@@ -6,7 +6,7 @@
 # portable core is built by CMake instead; here the same sources are compiled a
 # second time WITHOUT MV_HOST_TEST so the freestanding branch is what ships.
 #
-# Usage: ./scripts/build-kext.sh [--verbose]
+# Usage: ./scripts/build-kext.sh [--verbose] [--keep-going]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,7 +15,18 @@ BUNDLE="${BUILD}/MarvellAirPort.kext"
 OBJ="${BUILD}/obj"
 NAME="MarvellAirPort"
 VERBOSE=0
-[ "${1:-}" = "--verbose" ] && VERBOSE=1
+KEEP_GOING=0
+for arg in "$@"; do
+    case "${arg}" in
+        --verbose) VERBOSE=1 ;;
+        --keep-going) KEEP_GOING=1 ;;
+        *)
+            echo "error: unknown argument: ${arg}" >&2
+            echo "usage: $0 [--verbose] [--keep-going]" >&2
+            exit 2
+            ;;
+    esac
+done
 
 if [ "$(uname -s)" != "Darwin" ]; then
     echo "error: a kernel extension can only be built on macOS (this is $(uname -s))." >&2
@@ -91,24 +102,37 @@ fi
 # The bundle is an Intel kext (the 8897 shipped in x86_64 Macs) and the linker
 # below asks for x86_64, so the objects must be built for that slice as well.
 # On an Apple silicon runner clang would otherwise default to arm64.
-CFLAGS=(-std=c99 -arch x86_64 -mkernel -O2 -g -fno-builtin -fvisibility=hidden -Wall -Wextra -Werror)
+# -ferror-limit=0 removes clang's default 20-diagnostic cap, so one failed
+# translation unit reports every error it can reach instead of stopping early.
+CFLAGS=(-std=c99 -arch x86_64 -mkernel -O2 -g -fno-builtin -fvisibility=hidden -Wall -Wextra -Werror -ferror-limit=0)
 # Kernel.framework's own headers are not override-clean and mark the whole
 # IOKit networking family deprecated in favour of DriverKit.  Those warnings are
 # in Apple's headers, cannot be fixed here, and -Werror would turn them into
 # build failures.
 CXXFLAGS=(-std=c++17 -arch x86_64 -fapple-kext -fno-exceptions -fno-rtti -fno-threadsafe-statics
           -nostdinc++ -mkernel -O2 -g -fno-builtin -fvisibility=hidden -Wall -Wextra -Werror
-          -Wno-inconsistent-missing-override -Wno-deprecated-declarations)
+          -Wno-inconsistent-missing-override -Wno-deprecated-declarations
+          -ferror-limit=0)
 
 SRCS_C=("${ROOT}"/src/core/*.c "${ROOT}"/src/crypto/*.c)
 SRCS_CXX=("${ROOT}"/src/kext/*.cpp)
+
+# Compile one source per clang invocation, so a diagnostic in one file cannot
+# mask diagnostics in the others.  Without --keep-going the first failure exits
+# as before; with it every translation unit is attempted and the link is skipped
+# at the end, which is what CI uses to surface all errors in one run.
+COMPILE_FAILED=0
 
 echo "== compiling portable core (freestanding)"
 OBJS=()
 for src in "${SRCS_C[@]}"; do
     obj="${OBJ}/$(basename "${src%.c}").o"
     [ "${VERBOSE}" = 1 ] && echo "   clang ${src}"
-    clang "${CFLAGS[@]}" "${CPPFLAGS[@]}" -c "${src}" -o "${obj}"
+    if ! clang "${CFLAGS[@]}" "${CPPFLAGS[@]}" -c "${src}" -o "${obj}"; then
+        COMPILE_FAILED=1
+        [ "${KEEP_GOING}" = 1 ] || exit 1
+        continue
+    fi
     OBJS+=("${obj}")
 done
 
@@ -116,9 +140,18 @@ echo "== compiling kext layer"
 for src in "${SRCS_CXX[@]}"; do
     obj="${OBJ}/$(basename "${src%.cpp}").o"
     [ "${VERBOSE}" = 1 ] && echo "   clang++ ${src}"
-    clang++ "${CXXFLAGS[@]}" "${CPPFLAGS[@]}" -c "${src}" -o "${obj}"
+    if ! clang++ "${CXXFLAGS[@]}" "${CPPFLAGS[@]}" -c "${src}" -o "${obj}"; then
+        COMPILE_FAILED=1
+        [ "${KEEP_GOING}" = 1 ] || exit 1
+        continue
+    fi
     OBJS+=("${obj}")
 done
+
+if [ "${COMPILE_FAILED}" = 1 ]; then
+    echo "error: one or more translation units failed; not linking." >&2
+    exit 1
+fi
 
 echo "== linking ${NAME}.kext"
 # -r -kext produces the MH_KEXT_BUNDLE object the kernel loader expects while

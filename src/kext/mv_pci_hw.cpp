@@ -31,6 +31,7 @@ const mv_hw_ops_t MVPCIHardware::sOps = {
     &MVPCIHardware::opDmaFree,
     &MVPCIHardware::opDelayUs,
     &MVPCIHardware::opDelayMs,
+    &MVPCIHardware::opPciRead32,
 };
 
 bool MVPCIHardware::initWithProvider(IOPCIDevice *provider)
@@ -166,6 +167,21 @@ mv_status_t MVPCIHardware::opRegWrite(void *ctx, uint32_t reg, uint32_t val)
      * a status poll).  Compiles to an mfence on x86_64.
      */
     __sync_synchronize();
+    return MV_OK;
+}
+
+mv_status_t MVPCIHardware::opPciRead32(void *ctx, uint8_t where, uint32_t *val)
+{
+    MVPCIHardware *self = (MVPCIHardware *)ctx;
+    if (self == NULL || self->fProvider == NULL || val == NULL) {
+        return MV_EINVAL;
+    }
+    /*
+     * One config-space read of PCI_VENDOR_ID after the TX doorbell: the
+     * reference driver relies on it to keep the 8897 firmware out of an ASPM
+     * crash (pcie.c:1487-1492).  configRead32() ignores offset bits 0-1.
+     */
+    *val = self->fProvider->configRead32(where);
     return MV_OK;
 }
 

@@ -90,7 +90,10 @@ jobs:
           clang++ --version
 
       - name: Build kernel extension
-        run: bash scripts/build-kext.sh
+        # --keep-going compiles every source even after a failure, and the
+        # script passes -ferror-limit=0 to clang, so one CI run lists all
+        # diagnostics instead of stopping at the first broken translation unit.
+        run: bash scripts/build-kext.sh --keep-going
 
       - name: Verify bundle structure
         run: bash scripts/check-kext.sh

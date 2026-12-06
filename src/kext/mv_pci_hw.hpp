@@ -24,6 +24,7 @@
 #define MARVELL_MV_PCI_HW_HPP
 
 #include <IOKit/IOService.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>  /* also declares IOMemoryMap */
 #include <IOKit/pci/IOPCIDevice.h>
 
@@ -94,6 +95,7 @@ private:
     /* mv_hw_ops entry points.  ctx is the MVPCIHardware pointer. */
     static mv_status_t opRegRead(void *ctx, uint32_t reg, uint32_t *val);
     static mv_status_t opRegWrite(void *ctx, uint32_t reg, uint32_t val);
+    static mv_status_t opPciRead32(void *ctx, uint8_t where, uint32_t *val);
     static mv_status_t opDmaAlloc(void *ctx, size_t size, void **vaddr,
                                   uint64_t *paddr);
     static void opDmaFree(void *ctx, size_t size, void *vaddr, uint64_t paddr);

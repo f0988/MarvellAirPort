@@ -169,6 +169,11 @@ with `clang -mkernel`, links with `ld -r -kext`, and copies + `plutil -lint`s th
 be built on macOS"), which is why nothing in this directory has been through a
 compiler here — see [Status](#status-what-is-verified-and-what-is-not).
 
+Pass `--keep-going` to compile every translation unit even after a failure and
+report all diagnostics in one run; CI always does this. `--verbose` prints the
+compiler command for each file. Clang itself is given `-ferror-limit=0`, so a
+single file is not cut off at the default 20 errors either.
+
 The flags it uses that this layer depends on:
 
 | Flag | Why it matters here |
@@ -265,7 +270,7 @@ personality matches and the class lookup fails at load time.
 
 ### From `com.apple.iokit.IOPCIFamily`
 
-`IOPCIDevice`, `configRead8/16`, `setMemoryEnable`, `setIOEnable`,
+`IOPCIDevice`, `configRead8/16/32`, `setMemoryEnable`, `setIOEnable`,
 `setBusMasterEnable`, `getDeviceMemoryWithIndex`, `kIOPCIConfigVendorID`,
 `kIOPCIConfigDeviceID`, `kIOPCIConfigRevisionID`.
 
