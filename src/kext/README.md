@@ -217,6 +217,16 @@ The controller declares the two symbols `__attribute__((weak_import))`, so a
 build without the blob still links; `start()` then fails with a log message
 naming the file instead of trapping on a missing symbol.
 
+## Checks that run without a compiler
+
+`scripts/check-surface.py` (wired into `scripts/build-kext.sh` and CI) scans
+this directory for the four mistakes that would otherwise wait for a macOS
+runner to surface: a misspelled `mv_*` symbol, a core call with the wrong
+argument count, a log format that disagrees with its arguments, and an
+`IO80211*`/`apple80211*` identifier that no vendored header declares.
+`--self-test` proves the checker still detects each class.  It does not check
+types or the IOKit KPI, and it never substitutes for the first real compile.
+
 ## Private symbols this layer depends on
 
 Every entry is a declaration that exists **only** in the vendored headers (or in

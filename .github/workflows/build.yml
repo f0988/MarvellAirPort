@@ -29,6 +29,17 @@ jobs:
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure
 
+      - name: Kext surface checks
+        # Runs on the host because the kext cannot be compiled here: catches a
+        # misspelled core symbol, a wrong arity, a mismatched log format and an
+        # Apple identifier that no vendored header declares.  It is not a
+        # compiler; scripts/check-surface.py states what it does not cover.
+        # --self-test first, so a checker that has stopped detecting anything
+        # cannot pass by printing nothing.
+        run: |
+          python3 scripts/check-surface.py --self-test
+          python3 scripts/check-surface.py
+
       - name: Firmware inspector (only when a vendor image is present)
         # The blob is not redistributed, so most checkouts have no image.  When
         # one is present, the inspector must accept it: a malformed chain there

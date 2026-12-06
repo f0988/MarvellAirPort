@@ -53,6 +53,7 @@ add_executable(mv_tests
   tests/test_hw.c
   tests/test_fw.c
   tests/test_fw_real.c
+  tests/test_log.c
   tests/test_mlan.c
   tests/test_scan.c
   tests/test_bringup.c

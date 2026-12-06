@@ -29,6 +29,14 @@ if [ ! -f "${PLIST_SRC}" ]; then
     exit 1
 fi
 
+# Cheapest checks first: a misspelled core symbol or a wrong argument count costs
+# a full SDK compile to find otherwise, and the checker runs in a second.
+if command -v python3 >/dev/null 2>&1; then
+    python3 "${ROOT}/scripts/check-surface.py"
+else
+    echo "warning: python3 not found; skipping the kext surface checks" >&2
+fi
+
 rm -rf "${BUILD}"
 mkdir -p "${OBJ}" "${BUNDLE}/Contents/MacOS"
 

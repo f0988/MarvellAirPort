@@ -85,6 +85,19 @@ The suite prints one line per test and a `N checks, M failures` summary; the
 exit status is non-zero on any failure. It is also run under
 `-fsanitize=address,undefined` with clang (see `docs/PHASE-01-ANALYSIS.md`).
 
+The kext layer cannot be compiled off macOS, so `scripts/check-surface.py` runs
+on any host and checks the four mistakes a compiler would otherwise be needed
+to find: a core symbol the kext misspells, a call with the wrong argument count,
+a log format string that disagrees with its arguments, and an Apple identifier
+that no vendored header declares. It is not a compiler — it checks no types and
+knows nothing about IOKit — and it says so; it is wired into CI and into
+`scripts/build-kext.sh`.
+
+```sh
+python3 scripts/check-surface.py --self-test   # proves the checker still detects things
+python3 scripts/check-surface.py
+```
+
 ## What the tests actually prove
 
 * **Descriptor and pointer arithmetic** — byte-exact PFU and event descriptor
@@ -119,6 +132,10 @@ exit status is non-zero on any failure. It is also run under
   retry with exponential backoff, scan/association/handshake timeouts, MIC
   failure, key-install failure, link loss and reconnect, and disconnect/reset
   from every state.
+* **Diagnostics** — the log sink receives formatted lines, level filtering
+  keeps errors and drops informational noise, an over-long message is truncated
+  and still NUL-terminated, logging with no sink installed is silent, and every
+  status code has a name (including an unknown one).
 * **Crypto** — FIPS-197 known-answer AES vectors in both directions, RFC 3394
   unwrap vectors, SHA-1 and HMAC-SHA1 vectors, PRF consistency.
 
@@ -185,6 +202,7 @@ it lists the evidence each step must produce.
 | `docs/PHASE-08-SYSTEM-INTEGRATION.md` | acceptance evidence, failure-mode table |
 | `docs/PHASE-09-SLEEP-WAKE.md` | sleep/wake strategies, test matrix, unknowns |
 | `docs/HARDWARE-SETUP.md` | loading the kext on the Surface Pro 6, what to capture |
+| `docs/ACCEPTANCE.md` | the eight acceptance criteria, what proves each one, and the traps |
 
 ## Limits and non-goals
 
