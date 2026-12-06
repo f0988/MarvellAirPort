@@ -115,7 +115,8 @@ if [ "${CHECK_ONLY}" = 1 ]; then
         note "没有找到 ${NAME}.kext"
     fi
     if [ -d "${DEST}" ]; then note "已安装: ${DEST}"; else note "尚未安装: ${DEST}"; fi
-    if have kmutil && kmutil showloaded 2>/dev/null | grep -qi "${NAME}"; then
+    # grep -c（而不是 -q）读完整份输入：-q 一命中就退出会让 kmutil 吃到 SIGPIPE。
+    if have kmutil && [ "$(kmutil showloaded 2>/dev/null | grep -ci "${NAME}" || true)" -gt 0 ]; then
         note "kext 已加载"
     else
         note "kext 当前未显示为已加载"
@@ -151,17 +152,35 @@ KEXT_BID="$(plutil -extract CFBundleIdentifier raw "${KEXT}/Contents/Info.plist"
 if [ "${KEXT_BID}" != "${WANT_ID}" ]; then
     die "Bundle ID 不匹配：实际 '${KEXT_BID}'，预期 '${WANT_ID}'。"
 fi
-# kmutil 只接受带 _kmod_info 符号的二进制；缺了会在建内核集合时被拒：
-#   KMErrorDomain Code=31 "kexts must have a _kmod_info symbol"
-# 这个符号由 src/kext/kmod_info.c 提供，所以缺它说明手上是旧构建产物。
-# 装上去必然得到同一份报错，不如在改动系统之前就说清楚。
-require_kmod_info() {   # $1 = bundle 路径
-    local bin="$1/Contents/MacOS/${NAME}"
+# 建内核集合时，kmutil 会拒绝两类二进制，报错都是 KMErrorDomain Code=31：
+#   1. 缺 _kmod_info（符号由 src/kext/kmod_info.c 提供）
+#      "kexts must have a _kmod_info symbol"
+#   2. 带未定义的弱符号（多半是固件 blob 没链进去）
+#      "Has weak references but does not test for them"
+# 两种都必然装不上，所以在改动系统之前就拦下来说清楚。
+require_linkable() {   # $1 = bundle 路径
+    local bin="$1/Contents/MacOS/${NAME}" weak syms
     [ -f "${bin}" ] || return 0
     have nm || return 0
-    if nm "${bin}" 2>/dev/null | grep -q ' _kmod_info$'; then
+    # 符号表先落盘再 grep：nm 输出很大，grep -q 一命中就退出会让 nm 吃到
+    # SIGPIPE，pipefail 于是把“找到了”判成失败。
+    syms="$(mktemp -t mv-install-nm)"
+    nm "${bin}" > "${syms}" 2>/dev/null || true
+    nm -u -m "${bin}" > "${syms}.u" 2>/dev/null || true
+    # 弱引用同样会被拒：Has weak references but does not test for them.
+    weak="$(grep -i weak "${syms}.u" || true)"
+    if [ -n "${weak}" ]; then
+        rm -f "${syms}" "${syms}.u"
+        warn "${1} 带未定义的弱符号，装上去 kmutil 会报 Has weak references…"
+        printf '%s\n' "${weak}" | awk 'NR<=5 { print "      " $0 }'
+        note "这通常说明固件 blob 没链进去：请重新构建（build-kext.sh 会生成它）。"
+        return 1
+    fi
+    if grep -q ' _kmod_info$' "${syms}"; then
+        rm -f "${syms}" "${syms}.u"
         return 0
     fi
+    rm -f "${syms}" "${syms}.u"
     warn "${1} 里没有 _kmod_info 符号，装上去 kmutil 也会拒绝它。"
     note "报错会是: kexts must have a _kmod_info symbol (KMErrorDomain Code=31)。"
     note "这个符号由 src/kext/kmod_info.c 提供，请在源码树里重新构建:"
@@ -171,7 +190,7 @@ require_kmod_info() {   # $1 = bundle 路径
 }
 
 say "找到: ${KEXT}"
-require_kmod_info "${KEXT}" || die "kext 二进制缺少 _kmod_info，未改动系统。"
+require_linkable "${KEXT}" || die "kext 二进制形态不合格，未改动系统。"
 
 for tool in plutil codesign ditto; do
     have "${tool}" || die "缺少系统工具: ${tool}"
@@ -190,27 +209,11 @@ fi
 
 mkdir -p "${LOG_DIR}"
 
-# 源码树中固件 blob 过期时，先重新生成并构建。
-if [ "${KEXT}" = "build/kext/${NAME}.kext" ] && [ -x scripts/build-kext.sh ] && \
-   { [ -f firmware/pcie8897_uapsta.bin ] || [ -f firmware/pcie8897_uapsta_a0.bin ]; } && \
-   ! blob_ok; then
-    SRC_IMG="firmware/pcie8897_uapsta.bin"
-    [ -f "${SRC_IMG}" ] || SRC_IMG="firmware/pcie8897_uapsta_a0.bin"
-    say "生成固件 blob"
-    python3 - "${SRC_IMG}" src/kext/mv_fw_blob.c <<'PYGEN'
-import sys
-src, dst = sys.argv[1], sys.argv[2]
-data = open(src, "rb").read()
-with open(dst, "w") as f:
-    f.write("/* generated from %s - SPDX-License-Identifier: GPL-2.0-or-later */\n" % src)
-    f.write("#include <stdint.h>\n")
-    f.write("const uint8_t mv_fw_8897_bin[] = {\n")
-    for off in range(0, len(data), 16):
-        f.write("    " + ",".join("0x%02x" % b for b in data[off:off + 16]) + ",\n")
-    f.write("};\n")
-    f.write("const uint32_t mv_fw_8897_bin_len = %d;\n" % len(data))
-PYGEN
-    say "重新构建 kext"
+# 固件 blob 缺失或过期时先重新构建：blob 是强符号依赖，缺了链不进去，
+# 而带弱引用的二进制会被 kmutil 拒绝（Has weak references…）。
+# 生成 blob 的代码只在 build-kext.sh 里有一份，避免两处漂移。
+if [ "${KEXT}" = "build/kext/${NAME}.kext" ] && [ -x scripts/build-kext.sh ] && ! blob_ok; then
+    say "固件 blob 缺失或过期，重新构建 kext"
     if ! bash scripts/build-kext.sh --keep-going 2>&1 | tee "${LOG_DIR}/build.log"; then
         die "构建失败，日志: ${LOG_DIR}/build.log"
     fi
@@ -370,7 +373,8 @@ for pair in ${APPLY_LIST}; do
     break
 done
 
-if have kmutil && kmutil showloaded 2>/dev/null | grep -qi "${NAME}"; then
+# grep -c（而不是 -q）读完整份输入：-q 一命中就退出会让 kmutil 吃到 SIGPIPE。
+if have kmutil && [ "$(kmutil showloaded 2>/dev/null | grep -ci "${NAME}" || true)" -gt 0 ]; then
     say "加载成功: ${KEXT_BID}"
 elif [ "${LOAD_OK}" = 1 ]; then
     warn "加载命令已返回成功，但 kmutil showloaded 未确认。"

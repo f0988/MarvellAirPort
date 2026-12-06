@@ -346,8 +346,9 @@ generate_firmware_blob() {
 
     if [ -z "${src}" ]; then
         fail "no firmware image and no ${FW_BLOB#"${ROOT}/"}.
-       the kext references mv_fw_8897_bin[] at link time (weak_import), and
-       start() refuses to run without it.  place the vendor blob at
+       the kext references mv_fw_8897_bin[] as a strong symbol (a kext that
+       carries weak references cannot be placed in a kernel collection), so the
+       image must be linked in.  place the vendor blob at
        firmware/pcie8897_uapsta.bin (B0, chip rev 0x1200) or
        firmware/pcie8897_uapsta_a0.bin (A0, rev 0x1100) before installing."
     fi
@@ -735,7 +736,9 @@ fi
 # verify what was actually achieved
 # ---------------------------------------------------------------------------
 
-if kmutil showloaded 2>/dev/null | grep -qi "${NAME}"; then
+# grep -c reads the whole listing: -q would let grep exit early and make kmutil
+# die of SIGPIPE, which pipefail then reports as "not loaded".
+if [ "$(kmutil showloaded 2>/dev/null | grep -ci "${NAME}" || true)" -gt 0 ]; then
     say "loaded: ${BUNDLE_ID} appears in kmutil showloaded"
 else
     warn "${BUNDLE_ID} does not appear in kmutil showloaded -- it did not load."
@@ -747,7 +750,7 @@ else
 fi
 
 say "personality"
-if ioreg -r -n "${NAME}" -l 2>/dev/null | grep -q "${NAME}"; then
+if [ "$(ioreg -r -n "${NAME}" -l 2>/dev/null | grep -c "${NAME}" || true)" -gt 0 ]; then
     note "an ${NAME} object exists in the IORegistry: the PCI personality matched 11ab:2b38"
 else
     note "no ${NAME} object in the IORegistry yet: the personality did not attach"

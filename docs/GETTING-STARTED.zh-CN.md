@@ -220,8 +220,12 @@ self-test ok: all 4 mistake classes detected
 
 ### 4.1 生成固件 C 数组
 
-kext 通过 `mv_fw_8897_bin[]` / `mv_fw_8897_bin_len` 引用固件。先生成
-`src/kext/mv_fw_blob.c`（该文件已被 `.gitignore` 忽略）：
+kext 通过 `mv_fw_8897_bin[]` / `mv_fw_8897_bin_len` 引用固件，这两个是**强符号**：
+带弱引用的 kext 会被 kmutil 直接拒绝（见 §7.5.3），所以固件数组必须真的链进二进制。
+
+`scripts/build-kext.sh` 现在会自己生成 `src/kext/mv_fw_blob.c`（该文件已被
+`.gitignore` 忽略）：只要 `firmware/pcie8897_uapsta.bin` 存在且新于 blob，它就重新
+生成；两者都没有就报错停下。需要手动生成时：
 
 ```sh
 python3 - <<'PY'
@@ -240,8 +244,8 @@ PY
 ```
 
 `scripts/build-kext.sh` 会自动编译 `src/kext/*.c`，所以生成后不需要改脚本。
-不生成也能链接（符号是 `weak_import`），但 `start()` 会因找不到固件而失败，
-Wi-Fi 不会出现。
+**少了这个文件不能构建**：链接会报 `undefined symbol: _mv_fw_8897_bin`——这是有意的，
+因为弱引用版本虽然能链出来，却会在加载时被拒（§7.5.3）。
 
 ### 4.2 构建
 
@@ -592,12 +596,14 @@ nm build/kext/MarvellAirPort.kext/Contents/MacOS/MarvellAirPort | grep _kmod_inf
 ```
 
 安装包目录里那份 `MarvellAirPort.kext` 如果是旧构建产物，`一键安装.command` 现在
-会在改系统之前停下来说明原因（`kext 二进制缺少 _kmod_info`），而不是让 `kmutil`
-报 Code=31。
+会在改系统之前停下来说明原因（`kext 二进制形态不合格` 加具体缺什么），而不是让
+`kmutil` 再报一次 Code=31。
 
-装上 `_kmod_info` 之后，下一个可能拦路的是 `kextlibs` 的
-`621 symbols not found in any library kext`：那是未解析符号（大部分来自
-`IO80211Controller` 等 80211 私有接口）。真要定位某个符号，用：
+装上 `_kmod_info` 之后，日志里还留着 `kextlibs` 的
+`621 symbols not found in any library kext`。**这一行本身不必当作判据**：现代 macOS 上
+内核符号由启动内核集合提供，`kextlibs` 只查 kext 库，因而任何用内核 KPI 的 kext 都会
+得到一大串“未找到”，真正决定成败的是 `kmutil load` 的报错。要确认某个具体符号（例如
+`IO80211Controller` 的方法）在目标系统上是否存在：
 
 ```sh
 sudo nm -gU /System/Library/Extensions/IO80211Family.kext/Contents/MacOS/IO80211Family \
@@ -607,6 +613,52 @@ sudo nm -gU /System/Library/Extensions/IO80211Family.kext/Contents/MacOS/IO80211
 本机那份 `IO80211Family` 里确有该符号，问题就在 kext 自己的链接/依赖；没有，则是
 目标系统的 ABI 变了，属于另一类问题。
 
+注意 15.x 上这个 kext 的二进制**可能不在** `/System/Library/Extensions/IO80211Family.kext/
+Contents/MacOS/` 下（sealed volume 上有的系统 kext 只剩 Info.plist，代码在启动内核集合里）。
+先确认路径本身存在：
+
+```sh
+ls -l /System/Library/Extensions/IO80211Family.kext/Contents/
+ls -l /System/Library/Extensions/IO80211Family.kext/Contents/MacOS/ 2>/dev/null
+```
+
+真的只剩 plist 时，符号表只能从内核集合读：
+
+```sh
+kmutil inspect /System/Library/KernelCollections/BootKernelExtensions.kc 2>/dev/null | head
+```
+
+#### 7.5.3 `Has weak references but does not test for them`
+
+完整报错：
+
+```
+Error Domain=KMErrorDomain Code=31 "... Could not use 'org.marvellw8897.MarvellAirPort'
+because: Has weak references but does not test for them.  Test for weak references with
+OSKextSymbolIsResolved()."
+```
+
+出现这条，说明 `_kmod_info` 那一关已经过了（二进制已经是正常 kext 形态），被拒的是
+**弱引用**：内核集合在装载时要把未定义符号一次绑定完，一个符号要么必须存在，要么必须
+由 kext 自己用 `OSKextSymbolIsResolved()` 探测之后再使用。只写
+`__attribute__((weak_import))` 内核无法判断属于哪一种，于是整份拒绝——这跟用户态 dyld
+对弱符号的宽容行为正好相反。
+
+本项目踩的就是这个坑：固件数组原本声明成 `weak_import`，好让“没有 blob 也能链接”。
+那样链出来的二进制永远装不上。现在的做法：
+
+- `src/kext/MarvellAirPort.cpp` 里 `mv_fw_8897_bin` / `mv_fw_8897_bin_len` 是普通强引用；
+- `scripts/build-kext.sh` 负责生成 `src/kext/mv_fw_blob.c`，缺固件镜像时直接报错；
+- `scripts/check-kext.sh` 会检查二进制里没有未定义的弱符号。
+
+自查（`-u` 只看未定义符号，`-m` 打印类型）：
+
+```sh
+nm -u -m build/kext/MarvellAirPort.kext/Contents/MacOS/MarvellAirPort | grep -i weak
+```
+
+有输出就是还带弱引用，装上去一定还是这条错误。
+
 ### 7.6 加载后没有 Wi-Fi 接口
 
 按顺序查：
@@ -614,8 +666,8 @@ sudo nm -gU /System/Library/Extensions/IO80211Family.kext/Contents/MacOS/IO80211
 1. `kmutil showloaded | grep -i marvell` 是否真的加载；
 2. `ioreg -r -n MarvellAirPort -l` 是否出现；
 3. 驱动日志是否报 BAR 映射失败、work loop 为空、固件缺失；
-4. 如果日志说固件缺失，确认 `firmware/pcie8897_uapsta.bin` 存在，并重新生成
-   `src/kext/mv_fw_blob.c`、重新构建。
+4. 如果日志说 `the linked firmware image is empty`，确认 `firmware/pcie8897_uapsta.bin`
+   存在，重新跑一次 `scripts/build-kext.sh`（它会重新生成 blob），再装。
 
 ### 7.7 加载时 panic
 

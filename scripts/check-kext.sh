@@ -28,17 +28,26 @@ ID="$(plutil -extract CFBundleIdentifier raw "${BUNDLE}/Contents/Info.plist")"
 echo "   ${ID}"
 [ -n "${ID}" ] || fail "CFBundleIdentifier empty"
 
+# Symbol tables are captured to files first: piping nm into 'grep -q' makes
+# grep exit as soon as it matches, nm then dies of SIGPIPE, and with pipefail
+# the pipeline reports failure even though the symbol was found.
+TMP="$(mktemp -t mv-kext-check)"
+trap 'rm -f "${TMP}" "${TMP}".sym "${TMP}".undef "${TMP}".str' EXIT
+nm "${BIN}" > "${TMP}.sym" 2>/dev/null || true
+nm -u -m "${BIN}" > "${TMP}.undef" 2>/dev/null || true
+strings "${BIN}" > "${TMP}.str" 2>/dev/null || true
+
 echo "== kmod_info"
 # kmutil refuses to place a kext into a kernel collection without this symbol
 # (KMErrorDomain 31, "kexts must have a _kmod_info symbol").  It is declared in
 # src/kext/kmod_info.c, so a binary without it was linked from a build that did
 # not include that object -- typically an old bundle, or a link step that fell
 # back to ld -r.
-if ! nm "${BIN}" 2>/dev/null | grep -q ' _kmod_info$'; then
+if ! grep -q ' _kmod_info$' "${TMP}.sym"; then
     fail "no _kmod_info symbol in ${BIN#${BUNDLE}/}; kmutil would reject this bundle"
 fi
 KVER="$(plutil -extract CFBundleVersion raw "${BUNDLE}/Contents/Info.plist")"
-if ! strings "${BIN}" | grep -qx "${KVER}"; then
+if ! grep -qx "${KVER}" "${TMP}.str"; then
     fail "CFBundleVersion ${KVER} does not appear in the binary; kmod_info was built with a different version"
 fi
 echo "   _kmod_info present, module version ${KVER}"
@@ -67,12 +76,24 @@ print("   OSBundleLibraries:", ", ".join(sorted(libs)))
 PY
 
 echo "== no host libc"
-if nm -u "${BIN}" 2>/dev/null | grep -Eq '_printf$|_malloc$|_free$|_fopen$'; then
-    nm -u "${BIN}" | grep -E '_printf$|_malloc$|_free$|_fopen$'
+if grep -Eq '_printf$|_malloc$|_free$|_fopen$' "${TMP}.undef"; then
+    grep -E '_printf$|_malloc$|_free$|_fopen$' "${TMP}.undef" >&2
     fail "kext references host libc; it was probably built with MV_HOST_TEST"
 fi
 
+echo "== weak references"
+# A kext carrying undefined weak symbols is rejected when the kernel collection
+# is built (Code=31, "Has weak references but does not test for them"): the
+# collection linker binds every import at load time and cannot tell an optional
+# one from a required one.  Nothing in these sources asks for a weak import, so
+# any hit here is a regression -- the firmware blob used to be declared weak.
+if grep -qi 'weak' "${TMP}.undef"; then
+    grep -i 'weak' "${TMP}.undef" >&2
+    fail "bundle has undefined weak symbols; kmutil would reject it (docs 7.5.3)"
+fi
+echo "   none"
+
 echo "== undefined symbols (bound at load time)"
-nm -u "${BIN}" | wc -l
+wc -l < "${TMP}.undef"
 
 echo "all structural checks passed"

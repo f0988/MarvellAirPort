@@ -104,6 +104,48 @@ else
     echo "warning: python3 not found; skipping the kext surface checks" >&2
 fi
 
+# The firmware image is linked as a strong symbol (a kext carrying weak
+# references is refused by kmutil: "Has weak references but does not test for
+# them"), so the generated blob has to exist before the link.  It is not checked
+# in, and it goes stale whenever firmware/pcie8897_uapsta.bin is replaced, so
+# regenerate it here instead of failing the link on an undefined symbol.
+FW_BLOB="${ROOT}/src/kext/mv_fw_blob.c"
+FW_IMG=""
+for candidate in "${ROOT}/firmware/pcie8897_uapsta.bin" "${ROOT}/firmware/pcie8897_uapsta_a0.bin"; do
+    if [ -f "${candidate}" ]; then
+        FW_IMG="${candidate}"
+        break
+    fi
+done
+if [ -n "${FW_IMG}" ] && { [ ! -f "${FW_BLOB}" ] || [ "${FW_IMG}" -nt "${FW_BLOB}" ]; }; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "error: src/kext/mv_fw_blob.c is missing or stale and python3 is" >&2
+        echo "       not installed to generate it." >&2
+        exit 1
+    fi
+    echo "== generating src/kext/mv_fw_blob.c from firmware/$(basename "${FW_IMG}")"
+    python3 - "${FW_IMG}" "${FW_BLOB}" <<'PYGEN'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+data = open(src, "rb").read()
+with open(dst, "w") as f:
+    f.write("/* generated from %s - SPDX-License-Identifier: GPL-2.0-or-later */\n" % src)
+    f.write("#include <stdint.h>\n")
+    f.write("const uint8_t mv_fw_8897_bin[] = {\n")
+    for off in range(0, len(data), 16):
+        f.write("    " + ",".join("0x%02x" % b for b in data[off:off + 16]) + ",\n")
+    f.write("};\n")
+    f.write("const uint32_t mv_fw_8897_bin_len = %d;\n" % len(data))
+PYGEN
+fi
+if [ ! -f "${FW_BLOB}" ]; then
+    echo "error: src/kext/mv_fw_blob.c is missing and no firmware image was found" >&2
+    echo "       under ${ROOT}/firmware.  The kext links the image as a strong" >&2
+    echo "       symbol, so it cannot be built without one: put pcie8897_uapsta.bin" >&2
+    echo "       in ${ROOT}/firmware and rerun." >&2
+    exit 1
+fi
+
 rm -rf "${BUILD}"
 mkdir -p "${OBJ}" "${BUNDLE}/Contents/MacOS"
 
@@ -146,11 +188,11 @@ CXXFLAGS=(-std=c++17 -arch x86_64 -fapple-kext -fno-exceptions -fno-rtti -fno-th
           -ferror-limit=0)
 
 SRCS_C=("${ROOT}"/src/core/*.c "${ROOT}"/src/crypto/*.c)
-# Every .c in src/kext: the optional generated firmware blob (mv_fw_blob.c) and
+# Every .c in src/kext: the generated firmware blob (mv_fw_blob.c) and
 # kmod_info.c, which supplies the module symbol the kernel collection requires.
-# They are C, so the C++ glob below would miss them; without the blob the
-# weak_import symbols in the controller stay unresolved and start() refuses to
-# run, and without kmod_info kmutil rejects the bundle (Code=31).
+# They are C, so the C++ glob below would miss them; a missing blob now fails the
+# link on _mv_fw_8897_bin (a strong reference, see the comment above it), and a
+# missing kmod_info makes kmutil reject the bundle (Code=31).
 SRCS_KEXT_C=()
 for src in "${ROOT}"/src/kext/*.c; do
     if [ -e "${src}" ]; then

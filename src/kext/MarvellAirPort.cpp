@@ -58,15 +58,23 @@ extern "C" {
 /* ---------------------------------------------------------------------- */
 
 /*
- * The firmware image is linked in as a weak symbol generated from
- * firmware/pcie8897_uapsta.bin (see README.md for the exact command).  It is
- * deliberately optional: if the blob is absent the kext still loads and start()
- * fails with a message naming the file, instead of trapping on a missing
- * symbol.
+ * The firmware image is linked in from src/kext/mv_fw_blob.c, which
+ * build-kext.sh generates from firmware/pcie8897_uapsta.bin.  The symbols are
+ * strong references on purpose: a kext that carries weak references is refused
+ * when the kernel collection is built --
+ *
+ *   KMErrorDomain Code=31 "Has weak references but does not test for them.
+ *   Test for weak references with OSKextSymbolIsResolved()."
+ *
+ * -- because a kernel extension must either resolve its imports at load time or
+ * probe them with OSKextSymbolIsResolved(), and kxld cannot tell which is meant
+ * from a bare weak_import.  Declaring them weak "so the kext still builds
+ * without the blob" therefore produced a bundle that could not load at all;
+ * build-kext.sh now generates the blob (or stops) instead.
  */
 extern "C" {
-extern const uint8_t mv_fw_8897_bin[] __attribute__((weak_import));
-extern const uint32_t mv_fw_8897_bin_len __attribute__((weak_import));
+extern const uint8_t mv_fw_8897_bin[];
+extern const uint32_t mv_fw_8897_bin_len;
 }
 
 #define MV_DRIVER_VERSION_STRING "MarvellAirPort 0.7.0"
@@ -96,19 +104,14 @@ static void marvellLogSink(void *ctx, mv_log_level_t level, const char *message)
     }
 }
 
-/* Returns the linked firmware image, or NULL when the blob was not linked. */
+/* Returns the linked firmware image, or NULL for an empty generated blob. */
 static const uint8_t *firmwareImage(size_t *length)
 {
-    /*
-     * Reading through a volatile pointer keeps the compiler from folding the
-     * weak reference: an unresolved weak_import data symbol reads as 0.
-     */
-    const uint8_t *volatile base = mv_fw_8897_bin;
-    if (base == NULL) {
+    if (mv_fw_8897_bin_len == 0) {
         return NULL;
     }
     *length = (size_t)mv_fw_8897_bin_len;
-    return base;
+    return mv_fw_8897_bin;
 }
 
 /*
@@ -781,10 +784,9 @@ bool MarvellAirPort::downloadFirmware(void)
     size_t length = 0;
     const uint8_t *image = firmwareImage(&length);
     if (image == NULL || length == 0) {
-        MV_LOGE("fw: no firmware image is linked into this kext; start() "
-                "cannot continue.  Generate src/kext/mv_fw_blob.c from "
-                "firmware/pcie8897_uapsta.bin as described in "
-                "src/kext/README.md");
+        MV_LOGE("fw: the linked firmware image is empty; start() cannot "
+                "continue.  Regenerate src/kext/mv_fw_blob.c from "
+                "firmware/pcie8897_uapsta.bin (scripts/build-kext.sh does this).");
         return false;
     }
 

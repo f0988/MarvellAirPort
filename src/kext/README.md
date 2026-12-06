@@ -29,7 +29,7 @@ Generated at build time (not in the repository):
 
 | File | Role |
 | --- | --- |
-| `mv_fw_blob.c` | the firmware image as a byte array, weak-linked into the kext |
+| `mv_fw_blob.c` | the firmware image as a byte array, linked strongly into the kext |
 
 ## Bring-up order (as implemented)
 
@@ -233,12 +233,19 @@ with open(dst, 'w') as f:
 PY
 ```
 
-`scripts/build-kext.sh` compiles `src/kext/*.c` automatically, so the generated
-file is picked up without a separate build step; it is also git-ignored because
-it contains the vendor firmware bytes verbatim. The controller declares the two
-symbols `__attribute__((weak_import))`, so a build without the blob still links;
-`start()` then fails with a log message naming the file instead of trapping on a
-missing symbol.
+`scripts/build-kext.sh` runs this step itself — it regenerates the blob whenever
+the image is newer and stops with an error if neither exists — so the snippet
+above is only for regenerating it by hand. The file is git-ignored because it
+contains the vendor firmware bytes verbatim.
+
+The two symbols are **strong** references. Declaring them `weak_import` so that
+a build without the blob would still link looked harmless and was not: a kext
+carrying weak references is refused when the kernel collection is built —
+`KMErrorDomain Code=31 "Has weak references but does not test for them.  Test for
+weak references with OSKextSymbolIsResolved()."` — because the collection linker
+binds every undefined symbol at load time and cannot tell an optional import from
+a required one. `scripts/check-kext.sh` fails a bundle that still has undefined
+weak symbols, and `start()` logs if the linked image is empty.
 
 ## Checks that run without a compiler
 
