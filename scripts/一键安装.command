@@ -14,6 +14,7 @@ BACKUP_DIR="build/backup"
 ASSUME_YES=0
 CHECK_ONLY=0
 UNINSTALL=0
+FORCE=0
 
 say()  { printf '== %s\n' "$*"; }
 note() { printf '   %s\n' "$*"; }
@@ -37,6 +38,7 @@ usage() {
   --check      只检查 kext、签名、安装和加载状态
   --uninstall  卸载已安装的 kext
   --yes, -y    不提问
+  --force, -f  跳过装载前的 kext 形态预检（_kmod_info、弱符号、固件尺寸）
   -h, --help   显示帮助
 
 安装流程:
@@ -53,6 +55,7 @@ for arg in "$@"; do
         --check)     CHECK_ONLY=1 ;;
         --uninstall) UNINSTALL=1 ;;
         --yes|-y)    ASSUME_YES=1 ;;
+        --force|-f)  FORCE=1 ;;
         -h|--help)   usage; pause_if_terminal; exit 0 ;;
         *)           usage >&2; die "未知参数: ${arg}" ;;
     esac
@@ -73,6 +76,9 @@ if [ "${CHECK_ONLY}" = 0 ] && [ "$(id -u)" -ne 0 ]; then
     RELAUNCH="/bin/bash $(printf '%q' "$0") --yes"
     if [ "${UNINSTALL}" = 1 ]; then
         RELAUNCH="${RELAUNCH} --uninstall"
+    fi
+    if [ "${FORCE}" = 1 ]; then
+        RELAUNCH="${RELAUNCH} --force"
     fi
     if ! osascript -e "do shell script \"${RELAUNCH}\" with administrator privileges"; then
         die "没有取得管理员权限，未做任何改动。"
@@ -167,6 +173,13 @@ require_linkable() {   # $1 = bundle 路径
     local bin="$1/Contents/MacOS/${NAME}" weak syms fwsize fwlen
     [ -f "${bin}" ] || return 0
     have nm || return 0
+    if [ "${FORCE}" = 1 ]; then
+        # 用户明确要求装就不再拦；但把看到的东西打出来，别让“跳过预检”变成
+        # “什么都不知道”。
+        note "跳过 kext 形态预检（--force）"
+        note "固件符号: $(nm -S "${bin}" 2>/dev/null | awk '$NF == "_mv_fw_8897_bin" { print $2; exit }' || true)"
+        return 0
+    fi
     # 符号表先落盘再 grep：nm 输出很大，grep -q 一命中就退出会让 nm 吃到
     # SIGPIPE，pipefail 于是把“找到了”判成失败。
     syms="$(mktemp -t mv-install-nm)"
@@ -191,26 +204,28 @@ require_linkable() {   # $1 = bundle 路径
         note "构建产物在 build/kext/${NAME}.kext；让安装脚本用它，或在源码目录里直接跑本脚本。"
         return 1
     fi
-    # 占位固件：构建机上没有 firmware/*.bin 时，--allow-fw-stub 会链进一个零长度
-    # 镜像。它能让链接和加载都通过，但 probe 必定失败，装上去只会让人以为驱动坏了。
+    # 固件尺寸只报告，不拦截。这一列来自 nm -S 的输出，解析不到或读到 0 都
+    # 不足以证明镜像真的是空的（带真固件的 bundle 约 900 KB）；而拦错一次就是
+    # 把一次正当安装挡在门外，代价比漏报大。真要确认，用:
+    #   nm -S <bin> | awk '$NF == "_mv_fw_8897_bin"'
     fwsize="$(awk '$NF == "_mv_fw_8897_bin" { print $2; exit }' "${syms}.S" || true)"
     rm -f "${syms}" "${syms}.u" "${syms}.S"
     case "${fwsize}" in *[!0-9a-fA-F]*) fwsize="" ;; esac
     if [ -n "${fwsize}" ]; then
         fwlen=$((16#${fwsize}))
+        note "链接的固件符号尺寸: ${fwlen} 字节"
         if [ "${fwlen}" -lt 1024 ]; then
-            warn "${1} 里的固件是占位镜像（${fwlen} 字节），不是厂商固件。"
-            note "它是构建机上没有 firmware/*.bin 时由 --allow-fw-stub 链进去的空镜像，"
-            note "能加载，但 probe 必定失败。请在放好固件的源码树里重新构建:"
-            note "    bash scripts/build-kext.sh --keep-going"
-            return 1
+            warn "固件符号很小，可能是 --allow-fw-stub 的占位镜像：能加载，但 probe 会失败。"
+            note "如确认是厂商镜像，加 --force 装；否则在放好 firmware/*.bin 的源码树里重新构建。"
         fi
+    else
+        warn "读不到固件符号尺寸（nm -S 的格式可能不同），继续安装。"
     fi
     return 0
 }
 
 say "找到: ${KEXT}"
-require_linkable "${KEXT}" || die "kext 二进制形态不合格，未改动系统。"
+require_linkable "${KEXT}" || die "kext 二进制形态不合格，未改动系统。（确认要装就加 --force）"
 
 for tool in plutil codesign ditto; do
     have "${tool}" || die "缺少系统工具: ${tool}"

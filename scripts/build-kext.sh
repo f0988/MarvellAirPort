@@ -151,12 +151,12 @@ fi
 # A checkout without the vendor image (CI, or a fresh clone) cannot link the
 # strong symbol, so --allow-fw-stub links an empty image instead: the build still
 # type-checks and links every source, the driver refuses to start at runtime
-# (mv_fw_8897_bin_len == 0), and the installer refuses to install a bundle whose
-# symbol is this small.  Without the flag the build stops here on purpose.
+# (mv_fw_8897_bin_len == 0), and the installer reports the linked size and warns
+# when it looks like this stub.  Without the flag the build stops here on purpose.
 if [ ! -f "${FW_BLOB}" ] && [ -z "${FW_IMG}" ] && [ "${ALLOW_FW_STUB}" = 1 ]; then
     echo "warning: no firmware image under ${ROOT}/firmware; linking a zero-length stub" >&2
     echo "         so the sources still compile and link.  The bundle cannot drive" >&2
-    echo "         the 8897, and scripts/一键安装.command will refuse to install it." >&2
+    echo "         the 8897, and scripts/一键安装.command warns about it when installing." >&2
     cat > "${FW_BLOB}" <<'FWSTUB'
 /* Stub firmware image: this build had no vendor firmware file.  (Do not spell
  * the firmware path here with a slash-star pair: a block comment may not contain
@@ -165,8 +165,8 @@ if [ ! -f "${FW_BLOB}" ] && [ -z "${FW_IMG}" ] && [ "${ALLOW_FW_STUB}" = 1 ]; th
  * declaration is refused by kmutil: "Has weak references but does not test for
  * them").  A zero length keeps the link satisfied while making the driver stop
  * in firmwareImage(): the probe fails with a logged error instead of streaming
- * a placeholder to the card.  scripts/一键安装.command refuses to install a
- * bundle containing this stub. */
+ * a placeholder to the card.  scripts/一键安装.command reports the linked size
+ * and warns when it looks like this stub. */
 #include <stdint.h>
 const uint8_t mv_fw_8897_bin[1] = { 0 };
 const uint32_t mv_fw_8897_bin_len = 0;
