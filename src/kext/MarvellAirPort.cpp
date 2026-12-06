@@ -3981,3 +3981,16 @@ const char *MarvellAirPort::requestName(int type)
         return "request";
     }
 }
+
+/*
+ * Vtable padding for 15.x -- see MarvellAirPort.hpp for why these exist.
+ * They are pure padding: nothing in this driver calls them, and the framework
+ * cannot, because it does not know the names.
+ */
+void MarvellAirPort::mvVtablePad0(void) {}
+void MarvellAirPort::mvVtablePad1(void) {}
+void MarvellAirPort::mvVtablePad2(void) {}
+void MarvellAirPort::mvVtablePad3(void) {}
+void MarvellAirPort::mvVtablePad4(void) {}
+void MarvellAirPort::mvVtablePad5(void) {}
+

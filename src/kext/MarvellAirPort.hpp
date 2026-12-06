@@ -196,6 +196,34 @@ public:
     bool useAppleRSNSupplicant(IO80211Interface *interface) APPLE_KEXT_OVERRIDE;
     bool requiresExplicitMBufRelease(void) APPLE_KEXT_OVERRIDE;
 
+    /*
+     * --- vtable padding for 15.x --------------------------------------
+     *
+     * kmutil compares our vtable with the running superclass's and rejects a
+     * shorter one (15.8.3, after the IO80211Interface metadata problem was
+     * fixed):
+     *
+     *   Malformed vtable.  Super class '__ZTV17IO80211Controller' has 463
+     *   entries vs subclass '__ZTV14MarvellAirPort' with 457 entries
+     *
+     * The vendored IO80211Controller.h declares 16 reserved slots
+     * (OSMetaClassDeclareReservedUnused 0..15); the class in 15.8.3 has six
+     * more entries than that.  Editing Apple's reserved-slot list would tie the
+     * binary to one guess at a layout we cannot read, so the six entries are
+     * ours instead: a subclass may always append virtuals, and no framework
+     * code will ever call methods only this class declares.  Their bodies do
+     * nothing (MarvellAirPort.cpp).
+     *
+     * If a later build reports a bigger superclass table, raise the count here
+     * -- the loader prints both numbers, and the delta is the number to add.
+     */
+    virtual void mvVtablePad0(void);
+    virtual void mvVtablePad1(void);
+    virtual void mvVtablePad2(void);
+    virtual void mvVtablePad3(void);
+    virtual void mvVtablePad4(void);
+    virtual void mvVtablePad5(void);
+
 private:
     /* --- bring-up stages, in order ------------------------------------ */
     bool openProvider(void);

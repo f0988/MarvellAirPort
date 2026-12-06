@@ -736,6 +736,34 @@ because: Cannot find symbol for metaclass pointed to by
 需要改走 Skywalk 路线（`IO80211InfraProtocol`，itlwm 的 `AirportItlwmSkywalkInterface`
 就是这么写的），而不是继承 `IO80211Interface`。
 
+### 7.5.6 `Malformed vtable.  Super class '__ZTV17IO80211Controller' has N entries`
+
+完整报错（15.8.3 实测）：
+
+```
+Error Domain=KMErrorDomain Code=31 "... Could not use 'org.marvellw8897.MarvellAirPort'
+because: Malformed vtable.  Super class '__ZTV17IO80211Controller' has 463 entries vs
+subclass '__ZTV14MarvellAirPort' with 457 entries"
+```
+
+出现这条，说明元类符号和依赖两关都过了，装载器进到了**vtables 校验**：它拿我们编出来的
+`MarvellAirPort` 虚函数表和运行中 `IO80211Controller` 的比，要求子类的表**不短于**父类。
+我们的表只有 457 项，15.8.3 的父类有 463 项——差 6 项，因为 vendored 的
+`include/Airport/IO80211Controller.h` 比 15.8.3 少声明了 6 个虚函数槽位（它只声明了
+`OSMetaClassDeclareReservedUnused` 0..15）。
+
+这个差值跟依赖、SIP、签名都无关，改 plist 没有用，只能让编出来的表变长。做法
+（`src/kext/MarvellAirPort.hpp`、`MarvellAirPort.cpp`）：在 `MarvellAirPort` 自己末尾补
+6 个空的虚函数 `mvVtablePad0`…`mvVtablePad5`。C++ 允许子类追加虚函数，装载器只要求
+“不短于父类”，所以这 6 项合法地补齐了缺口，而且它们不会产生任何新的未定义符号
+（这正是我们修元类符号时想避免的东西）。
+
+为什么不去改 Apple 的 reserved 槽位：改 `IO80211Controller.h` 意味着押注 15.8.3 的
+虚函数顺序与我们手上这份头文件一致；补自己的槽位不需要知道 Apple 的顺序。
+
+如果下次报的是“463 vs 465”这类新数字，把差值加进 `MarvellAirPort.hpp` 那段 padding
+即可——装载器每次都会把两个数字打出来。
+
 ### 7.6 加载后没有 Wi-Fi 接口
 
 按顺序查：
