@@ -586,7 +586,12 @@ chmod -R go-w "${DEST}"
 chmod 755 "${DEST}/Contents/MacOS/${NAME}"
 
 say "loading"
-if ! kmutil load -p "${DEST}" 2>&1 | tee "${LOG_DIR}/load.log"; then
+# tee always exits 0, so the pipeline cannot report kmutil's status on its own:
+# write the log first, then judge the exit status.
+LOAD_RC=0
+kmutil load -p "${DEST}" >"${LOG_DIR}/load.log" 2>&1 || LOAD_RC=$?
+cat "${LOG_DIR}/load.log"
+if [ "${LOAD_RC}" != 0 ]; then
     warn "kmutil load -p was refused; the messages above are the diagnosis"
     if have kextutil; then
         note "kextutil diagnosis (this also attempts the load):"

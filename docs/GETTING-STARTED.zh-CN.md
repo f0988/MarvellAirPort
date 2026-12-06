@@ -480,6 +480,40 @@ bash scripts/build-kext.sh --keep-going
 
 先看 `log show` 里的拒绝原因和 `kmutil` 的原始报错。
 
+#### 7.5.1 `could not find version compatible with '1.0'`
+
+完整报错形如：
+
+```
+Error Domain=KMErrorDomain Code=71 "Unable to resolve dependencies: 'Kext
+org.marvellw8897.MarvellAirPort v0.7.0 ...' names a dependency on
+'com.apple.kpi.iokit', but could not find version compatible with '1.0'."
+```
+
+这是 `Info.plist` 里 `OSBundleLibraries` 的**版本号写法**问题，与 SIP、AMFI
+(`amfi_get_out_of_my_way=1`)、签名都无关——加载在依赖解析阶段就被拒绝了。
+
+事实：
+
+- `com.apple.kpi.*` 的版本号等于 Darwin 版本：macOS 15.x 上是 `24.0.0`。
+- 依赖匹配规则是“依赖项版本**等于**整个版本串”，或“依赖项**主版本号为 0**”
+  （`0.0` 表示任意版本）。`1.0` 两者都不满足，所以任何 `com.apple.kpi.*` 都解析失败。
+- `com.apple.iokit.*`（IOPCIFamily、IONetworkingFamily、IO80211Family…）的版本
+  是各家自己的编号（如 `950`、`26.0.0`），`1.0` 同样不保证匹配。
+
+修法：把 `com.apple.kpi.bsd / libkern / mach / iokit` 四项统一写成 `0.0`，
+不要写 `24.0.0`（换台系统版本不同的机器又得改）。`Info.plist` 已经按这个改好。
+
+改完之后如果换成 `can't resolve library ... IO80211FamilyLegacy`，说明的是
+另一件事：15.x 上这个 bundle 的 id 可能已不是 `IO80211FamilyLegacy`。用真实值确认：
+
+```sh
+kmutil showloaded | grep -iE 'IO80211|IONetworking|IOPCI'
+ls -d /System/Library/Extensions/IO80211Family*.kext
+```
+
+`kextutil -v <bundle>` 会一次列出**全部**解析不了的依赖，比 `kmutil` 只报第一个有用。
+
 ### 7.6 加载后没有 Wi-Fi 接口
 
 按顺序查：
