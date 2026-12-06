@@ -202,6 +202,7 @@ it lists the evidence each step must produce.
 | `docs/PHASE-08-SYSTEM-INTEGRATION.md` | acceptance evidence, failure-mode table |
 | `docs/PHASE-09-SLEEP-WAKE.md` | sleep/wake strategies, test matrix, unknowns |
 | `docs/HARDWARE-SETUP.md` | loading the kext on the Surface Pro 6, what to capture |
+| `docs/GETTING-STARTED.zh-CN.md` | 简体中文上手教程：构建、测试、加载与取证 |
 | `docs/ACCEPTANCE.md` | the eight acceptance criteria, what proves each one, and the traps |
 
 ## Limits and non-goals

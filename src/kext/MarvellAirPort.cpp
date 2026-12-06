@@ -144,16 +144,17 @@ static void setCapability(uint8_t *capabilities, unsigned int bit)
 }
 
 /*
- * The channels this driver is willing to scan, with the flags reported to the
- * stack.  DFS channels (52-64, 100-144) are advertised but not scanned: the
- * scan command built by mv_cmd_802_11_scan() uses the active dwell time and
- * active scanning on a DFS channel is not permitted.
+ * The channels this driver scans, with the flags reported to the stack.
+ * `active` is false for DFS channels (52-64, 100-144): they are advertised and
+ * scanned, but with the passive dwell time, because active scanning on a DFS
+ * channel is not permitted.  mv_cmd_802_11_scan_multi() selects the dwell and
+ * the PASSIVE_SCAN bit from this flag.
  */
 struct mv_channel_desc {
     uint8_t channel;
     uint8_t band;
     uint32_t flags;   /* APPLE80211_C_FLAG_* */
-    bool scannable;
+    bool active;
 };
 
 static const struct mv_channel_desc kChannels[] = {
@@ -237,6 +238,22 @@ static const struct mv_channel_desc *channelDesc(uint8_t channel)
         }
     }
     return NULL;
+}
+
+/*
+ * True when the channel must be scanned passively.  The table is authoritative
+ * for the channels this driver advertises; the numeric fallback keeps a
+ * channel that only appeared in an apple80211 request from being actively
+ * probed when it falls in the DFS ranges.
+ */
+static bool channelNeedsPassive(uint8_t channel)
+{
+    const struct mv_channel_desc *desc = channelDesc(channel);
+    if (desc != NULL) {
+        return !desc->active;
+    }
+    return (channel >= 52 && channel <= 64) ||
+           (channel >= 100 && channel <= 144);
 }
 
 /*
@@ -1698,10 +1715,8 @@ mv_status_t MarvellAirPort::stationScan(void *context, const uint8_t *ssid,
 
     uint8_t channels[kChannelCount];
     uint32_t count = 0;
-    for (uint32_t i = 0; i < kChannelCount && count < kChannelCount; i++) {
-        if (kChannels[i].scannable) {
-            channels[count++] = kChannels[i].channel;
-        }
+    for (uint32_t i = 0; i < kChannelCount; i++) {
+        channels[count++] = kChannels[i].channel;
     }
     if (count == 0) {
         MV_LOGE("station: no scannable channels");
@@ -2716,6 +2731,56 @@ IOReturn MarvellAirPort::getRSSI(void *data)
     }
 
     int32_t value = fInterface->currentRssi();
+
+    /*
+     * Ask the firmware for a fresh measurement.  The cached value only changes
+     * when the station publishes link state, so without this an idle link
+     * would report the same RSSI forever.  A failed query is not an error for
+     * the getter: the last known value is still a real reading from this
+     * association.
+     */
+    uint8_t command[MV_CMD_RSSI_INFO_LEN];
+    int built = mv_cmd_802_11_rssi_info(command, sizeof(command), 0);
+    if (built > 0) {
+        uint8_t response[MV_CMD_HDR_LEN + MV_RSSI_INFO_RSP_LEN];
+        uint32_t responseLength = 0;
+        if (submitBuilt(command, built, response, sizeof(response),
+                        &responseLength) == MV_OK &&
+            responseLength >= MV_CMD_HDR_LEN + MV_RSSI_INFO_RSP_LEN) {
+            mv_rssi_info_t info;
+            if (mv_rsp_rssi_info(response + MV_CMD_HDR_LEN,
+                                 responseLength - MV_CMD_HDR_LEN,
+                                 &info) == MV_OK) {
+                /*
+                 * Prefer the last beacon: it is updated while idle and is the
+                 * value the framework's RSSI display is about.  A zero means
+                 * "no sample yet", so fall back through data and averages.
+                 */
+                int32_t measured = 0;
+                if (info.bcn_rssi_last != 0) {
+                    measured = info.bcn_rssi_last;
+                } else if (info.data_rssi_last != 0) {
+                    measured = info.data_rssi_last;
+                } else if (info.bcn_rssi_avg != 0) {
+                    measured = info.bcn_rssi_avg;
+                } else if (info.data_rssi_avg != 0) {
+                    measured = info.data_rssi_avg;
+                }
+                if (measured != 0) {
+                    value = measured;
+                    fInterface->setCurrentRssi(value,
+                                                mv_rssi_to_metric(value));
+                }
+            } else {
+                MV_LOGD("rssi: response did not decode");
+            }
+        } else {
+            MV_LOGD("rssi: query did not return a full measurement");
+        }
+    } else {
+        MV_LOGD("rssi: command build failed (%d)", built);
+    }
+
     rssi->num_radios = 1;
     rssi->rssi_unit = APPLE80211_UNIT_DBM;
     rssi->rssi[0] = value;
@@ -3038,14 +3103,12 @@ IOReturn MarvellAirPort::handleScanRequest(void *data)
     }
     if (count == 0) {
         /*
-         * No channel list: scan what this driver is allowed to scan actively.
-         * DFS channels stay out (mv_cmd_802_11_scan always uses the active
-         * dwell time and active scanning on DFS is not permitted).
+         * No channel list: scan every channel this driver advertises.  DFS
+         * channels are included and marked passive by scanChannels(), so the
+         * sweep no longer has to skip them.
          */
         for (uint32_t i = 0; i < kChannelCount; i++) {
-            if (kChannels[i].scannable) {
-                channels[count++] = kChannels[i].channel;
-            }
+            channels[count++] = kChannels[i].channel;
         }
     }
 
@@ -3132,16 +3195,37 @@ bool MarvellAirPort::scanChannels(const uint8_t *channels, uint32_t count,
 
     bool ok = true;
     uint32_t failures = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        if (scanOneChannel(channels[i], ssid, ssidLength)) {
+    for (uint32_t offset = 0; offset < count;
+         offset += (uint32_t)MV_CMD_SCAN_MAX_CHANNELS) {
+        mv_scan_chan_t batch[MV_CMD_SCAN_MAX_CHANNELS];
+        uint32_t batchCount = 0;
+
+        for (uint32_t i = offset;
+             i < count && batchCount < (uint32_t)MV_CMD_SCAN_MAX_CHANNELS; i++) {
+            uint8_t channel = channels[i];
+            if (channel == 0) {
+                continue;
+            }
+            batch[batchCount].channel = channel;
+            batch[batchCount].passive = channelNeedsPassive(channel) ? 1 : 0;
+            batch[batchCount].dwell_ms = 0;
+            batchCount++;
+        }
+        if (batchCount == 0) {
+            continue;
+        }
+
+        if (scanChannelBatch(batch, batchCount, ssid, ssidLength)) {
             failures = 0;
             continue;
         }
         failures++;
-        MV_LOGW("scan: channel %u failed (%u consecutive)",
-                (unsigned)channels[i], (unsigned)failures);
+        MV_LOGW("scan: batch of %u channel(s) starting at %u failed (%u "
+                "consecutive)",
+                (unsigned)batchCount, (unsigned)batch[0].channel,
+                (unsigned)failures);
         if (failures >= 2) {
-            /* Two channels in a row failing is a firmware problem, not a
+            /* Two commands in a row failing is a firmware problem, not a
              * quiet band; stop instead of hammering the command path. */
             ok = false;
             break;
@@ -3152,19 +3236,27 @@ bool MarvellAirPort::scanChannels(const uint8_t *channels, uint32_t count,
     return ok;
 }
 
-bool MarvellAirPort::scanOneChannel(uint8_t channel, const uint8_t *ssid,
-                                    uint8_t ssidLength)
+bool MarvellAirPort::scanChannelBatch(const mv_scan_chan_t *channels,
+                                      uint32_t count, const uint8_t *ssid,
+                                      uint8_t ssidLength)
 {
-    if (channel == 0) {
+    if (channels == NULL || count == 0 ||
+        count > (uint32_t)MV_CMD_SCAN_MAX_CHANNELS) {
         return false;
     }
 
-    uint8_t command[MV_CMD_SCAN_FIXED_LEN + MV_CMD_SCAN_CHAN_ENTRY_LEN + 128];
-    int built = mv_cmd_802_11_scan(command, sizeof(command), 0, ssid, ssidLength,
-                                   MV_BSS_MODE_INFRA, channel);
+    /*
+     * A batch is at most 14 entries.  The largest command is a wildcard scan
+     * with 14 channels: 8 header + 7 fixed + 5 SSID TLV + 32 SSID + 4 chan TLV
+     * + 98 entries = 154 bytes, so 256 is comfortably above the maximum.
+     */
+    uint8_t command[256];
+    int built = mv_cmd_802_11_scan_multi(command, sizeof(command), 0, ssid,
+                                         ssidLength, MV_BSS_MODE_INFRA, NULL,
+                                         channels, count);
     if (built <= 0) {
-        MV_LOGE("scan: mv_cmd_802_11_scan(channel %u) failed (%d)",
-                (unsigned)channel, built);
+        MV_LOGE("scan: mv_cmd_802_11_scan_multi(%u channels) failed (%d)",
+                (unsigned)count, built);
         return false;
     }
 
@@ -3174,8 +3266,8 @@ bool MarvellAirPort::scanOneChannel(uint8_t channel, const uint8_t *ssid,
         return false;
     }
     if (responseLength <= MV_CMD_HDR_LEN) {
-        MV_LOGD("scan: channel %u returned an empty response",
-                (unsigned)channel);
+        MV_LOGD("scan: batch of %u channel(s) returned an empty response",
+                (unsigned)count);
         return true;
     }
 

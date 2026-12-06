@@ -30,3 +30,5 @@ captures/
 firmware/*.bin.extracted
 # Vendor firmware is never committed (see NOTICE)
 firmware/*.bin
+# Generated from the vendor blob; it contains the firmware bytes verbatim.
+src/kext/mv_fw_blob.c

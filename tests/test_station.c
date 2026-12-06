@@ -832,6 +832,38 @@ TEST_CASE(station_bssid_override)
     CHECK_EQ(e.f.assoc_params.channel, 6);
 }
 
+TEST_CASE(station_hidden_ssid)
+{
+    env_t e;
+    mv_bss_t hidden;
+    static const uint8_t no_ssid[1] = { 0 };
+    uint8_t rsn[20];
+    uint8_t ies[64];
+
+    env_start(&e);
+    make_rsn(rsn, suite_ccmp, suite_ccmp, akm_psk, 0);
+    make_bss(&hidden, bssid_ap, no_ssid, 0, -40, 6, ies,
+             make_ies(ies, rsn, sizeof(rsn), 0));
+
+    /* Without a pinned BSSID a hidden AP cannot be identified. */
+    CHECK_EQ(mv_station_connect(&e.st, test_ssid, 4, test_pass, 8, NULL),
+             MV_OK);
+    CHECK_EQ(mv_station_scan_done(&e.st, &hidden, 1), MV_OK);
+    CHECK_EQ(e.st.state, MV_STATION_BACKOFF);
+    CHECK_EQ(e.st.last_reason, MV_STATION_REASON_NO_AP);
+
+    /* With the BSSID pinned the requested SSID is used for association. */
+    env_start(&e);
+    CHECK_EQ(mv_station_connect(&e.st, test_ssid, 4, test_pass, 8, bssid_ap),
+             MV_OK);
+    CHECK_EQ(mv_station_scan_done(&e.st, &hidden, 1), MV_OK);
+    CHECK_EQ(e.st.state, MV_STATION_ASSOCIATING);
+    CHECK_EQ(e.f.assoc_calls, 1);
+    CHECK_MEM(e.f.assoc_params.bssid, bssid_ap, 6);
+    CHECK_EQ(e.f.assoc_params.ssid_len, 4);
+    CHECK_MEM(e.f.assoc_params.ssid, test_ssid, 4);
+}
+
 /* ------------------------------------------------------------------ */
 /* refusals                                                           */
 /* ------------------------------------------------------------------ */

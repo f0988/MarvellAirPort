@@ -115,6 +115,15 @@ CXXFLAGS=(-std=c++17 -arch x86_64 -fapple-kext -fno-exceptions -fno-rtti -fno-th
           -ferror-limit=0)
 
 SRCS_C=("${ROOT}"/src/core/*.c "${ROOT}"/src/crypto/*.c)
+# Optional generated firmware blob (src/kext/mv_fw_blob.c).  It is a .c file,
+# so the C++ glob below would miss it; without it the weak_import symbols in
+# the controller stay unresolved and start() refuses to run.
+SRCS_KEXT_C=()
+for src in "${ROOT}"/src/kext/*.c; do
+    if [ -e "${src}" ]; then
+        SRCS_KEXT_C+=("${src}")
+    fi
+done
 SRCS_CXX=("${ROOT}"/src/kext/*.cpp)
 
 # Compile one source per clang invocation, so a diagnostic in one file cannot
@@ -135,6 +144,20 @@ for src in "${SRCS_C[@]}"; do
     fi
     OBJS+=("${obj}")
 done
+
+if [ "${#SRCS_KEXT_C[@]}" -gt 0 ]; then
+    echo "== compiling embedded firmware blob"
+    for src in "${SRCS_KEXT_C[@]}"; do
+        obj="${OBJ}/$(basename "${src%.c}").o"
+        [ "${VERBOSE}" = 1 ] && echo "   clang ${src}"
+        if ! clang "${CFLAGS[@]}" "${CPPFLAGS[@]}" -c "${src}" -o "${obj}"; then
+            COMPILE_FAILED=1
+            [ "${KEEP_GOING}" = 1 ] || exit 1
+            continue
+        fi
+        OBJS+=("${obj}")
+    done
+fi
 
 echo "== compiling kext layer"
 for src in "${SRCS_CXX[@]}"; do

@@ -112,6 +112,68 @@ int mv_cmd_mac_control(uint8_t *buf, size_t cap, uint16_t seq, uint32_t action)
 }
 
 /* ---------------------------------------------------------------------
+ * 802_11_MAC_ADDRESS (0x004d)
+ *
+ * Payload is struct host_cmd_ds_802_11_mac_address { le16 action;
+ * u8 mac_addr[6]; } (fw.h:1160-1163).  mwifiex_cmd_802_11_mac_address()
+ * (sta_cmd.c:412-427) always sends 8 + 8 bytes and only fills mac_addr for
+ * a SET; the zeroed GET payload is what the firmware answers with the
+ * current address (sta_cmdresp.c:481-493 copies it unconditionally).
+ * ------------------------------------------------------------------ */
+int mv_cmd_802_11_mac_address(uint8_t *buf, size_t cap, uint16_t seq,
+                              uint16_t action, const uint8_t *mac)
+{
+    int rc;
+
+    if (action == MV_ACT_GEN_SET && mac == NULL)
+        return MV_EINVAL;
+
+    rc = mv_cmd_begin(buf, cap, MV_CMD_MAC_ADDRESS_LEN,
+                      MV_CMD_802_11_MAC_ADDRESS, seq);
+    if (rc < 0)
+        return rc;
+
+    mv_put_le16(buf + MV_CMD_HDR_LEN, action);
+    if (mac != NULL)
+        mv_memcpy(buf + MV_CMD_HDR_LEN + 2, mac, 6);
+    return rc;
+}
+
+/* ---------------------------------------------------------------------
+ * MAC_MULTICAST_ADR (0x0010)
+ *
+ * Payload is struct host_cmd_ds_mac_multicast_adr { le16 action;
+ * le16 num_of_adrs; u8 mac_list[][6]; } (fw.h:1169-1173).
+ * mwifiex_cmd_mac_multicast_adr() (sta_cmd.c:437-455) writes the action,
+ * the count actually supplied, and exactly count addresses -- the struct's
+ * fixed 32-entry array is not sent whole.
+ * ------------------------------------------------------------------ */
+int mv_cmd_mac_multicast_adr(uint8_t *buf, size_t cap, uint16_t seq,
+                             uint16_t action, const uint8_t *list,
+                             uint16_t count)
+{
+    size_t total;
+    int rc;
+
+    if (count > MV_CMD_MAC_MULTICAST_MAX)
+        return MV_EINVAL;
+    if (count != 0u && list == NULL)
+        return MV_EINVAL;
+
+    total = (size_t)MV_CMD_MAC_MULTICAST_FIXED_LEN + (size_t)count * 6u;
+    rc = mv_cmd_begin(buf, cap, total, MV_CMD_MAC_MULTICAST_ADR, seq);
+    if (rc < 0)
+        return rc;
+
+    mv_put_le16(buf + MV_CMD_HDR_LEN, action);
+    mv_put_le16(buf + MV_CMD_HDR_LEN + 2, count);
+    if (count != 0u)
+        mv_memcpy(buf + MV_CMD_MAC_MULTICAST_FIXED_LEN, list,
+                  (size_t)count * 6u);
+    return rc;
+}
+
+/* ---------------------------------------------------------------------
  * 802_11_RSSI_INFO (0x00a4), action = get
  *
  * Payload is struct host_cmd_ds_802_11_rssi_info (fw.h:1137-1143):
@@ -137,14 +199,14 @@ int mv_cmd_802_11_rssi_info(uint8_t *buf, size_t cap, uint16_t seq)
 }
 
 /* ---------------------------------------------------------------------
- * 802_11_SCAN (0x0006), one channel
+ * 802_11_SCAN (0x0006), one or more channels
  *
  * Payload starts with struct host_cmd_ds_802_11_scan (fw.h:1627-1631):
  *   u8 bss_mode; u8 bssid[6]; u8 tlv_buffer[];
  * i.e. 7 fixed bytes, then TLVs.  mwifiex_cmd_802_11_scan()
  * (scan.c:1594-1613) has the same fixed part and appends the configuration
  * TLVs built by mwifiex_config_scan() (scan.c:807-1119).  For a directed
- * scan of one SSID on one channel, the TLVs are:
+ * scan of one SSID over count channels, the TLVs are:
  *
  *   mwifiex_ie_types_wildcard_ssid_params (fw.h:880-884):
  *     +0  le16 type = 0x0112 (TLV_TYPE_WILDCARDSSID)
@@ -153,30 +215,35 @@ int mv_cmd_802_11_rssi_info(uint8_t *buf, size_t cap, uint16_t seq)
  *                                      empty wildcard (scan.c:907-917)
  *     +5  u8  ssid[ssid_len]
  *
- *   mwifiex_ie_types_chan_list_param_set holding one chan_scan_param_set
- *   (fw.h:796-807):
+ *   mwifiex_ie_types_chan_list_param_set holding count chan_scan_param_set
+ *   entries (fw.h:796-807):
  *     +0  le16 type = 0x0101 (TLV_TYPE_CHANLIST)
- *     +2  le16 len  = 7 (one entry, no alignment bytes)
- *     +4  u8  radio_type       = 0 for ch <= 14, else 1 (fw.h:478-479).
- *                              mwifiex gets this from cfg80211's band via
- *                              mwifiex_band_to_radio_type() (join.c:1586-1600,
- *                              called from scan.c:1037-1038); this API takes
- *                              only a channel number, so the band is inferred
- *                              from the IEEE channel plan (1..14 = 2.4 GHz).
- *     +5  u8  chan_number
- *     +6  u8  chan_scan_mode_bitmap
- *     +7  le16 min_scan_time   = 40 ms
- *     +9  le16 max_scan_time   = 40 ms
+ *     +2  le16 len  = 7 * count (no alignment bytes)
+ *     then per entry:
+ *       +0  u8  radio_type       = 0 for ch <= 14, else 1 (fw.h:478-479).
+ *                                mwifiex gets this from cfg80211's band via
+ *                                mwifiex_band_to_radio_type() (join.c:1586-1600,
+ *                                called from scan.c:1037-1038); this API takes
+ *                                only a channel number, so the band is inferred
+ *                                from the IEEE channel plan (1..14 = 2.4 GHz).
+ *       +1  u8  chan_number
+ *       +2  u8  chan_scan_mode_bitmap
+ *       +3  le16 min_scan_time
+ *       +5  le16 max_scan_time
  *
- * The user-supplied channel path in mwifiex sets DISABLE_CHAN_FILT
- * unconditionally and PASSIVE_SCAN | HIDDEN_SSID_REPORT only for a passive
- * scan (scan.c:1055-1101); a directed scan is active, so only
- * DISABLE_CHAN_FILT is set.  The dwell time is the active scan time,
- * MWIFIEX_ACTIVE_SCAN_CHAN_TIME = 40 (init.c:241, main.h:106).
+ * Mode and dwell follow the user-supplied channel path in mwifiex
+ * (scan.c:1055-1101): DISABLE_CHAN_FILT is always set, a passive entry adds
+ * PASSIVE_SCAN | HIDDEN_SSID_REPORT, and an unset dwell defaults to the
+ * passive 110 ms or the active 40 ms respectively (main.h:105-107).  Both
+ * min and max receive the same value.  mwifiex uses one dwell for the whole
+ * batch; here each entry carries its own, which is what lets the caller mix
+ * active and DFS channels in one command.
  *
- * No BSSID TLV is ever emitted: mwifiex only adds one when
- * adapter->ext_scan && specific_bssid != 0 (scan.c:884-893) and this
- * builder has no BSSID argument, so bssid[6] stays zero ("no filter").
+ * bssid is the filter in the fixed header, not a TLV: mwifiex copies
+ * adapter->specific_bssid into those six bytes (scan.c:873-880), and an
+ * all-zero address means "no filter".  No BSSID TLV is ever emitted; mwifiex
+ * adds one only for an extended-scan adapter with a specific BSSID
+ * (scan.c:884-893).
  *
  * Deliberately absent (adapter-state dependent, see mv_cmd.h):
  *   - TLV_TYPE_BSS_MODE (0x01ce): only for ext_scan adapters
@@ -184,31 +251,41 @@ int mv_cmd_802_11_rssi_info(uint8_t *buf, size_t cap, uint16_t seq)
  *   - HT capability TLV and the per-command supported-rates TLV
  *     (scan.c:572-601, 1029-1041): band and rate table state
  * ------------------------------------------------------------------ */
-int mv_cmd_802_11_scan(uint8_t *buf, size_t cap, uint16_t seq,
-                       const uint8_t *ssid, uint8_t ssid_len,
-                       uint8_t bss_mode, uint8_t channel)
+int mv_cmd_802_11_scan_multi(uint8_t *buf, size_t cap, uint16_t seq,
+                             const uint8_t *ssid, uint8_t ssid_len,
+                             uint8_t bss_mode, const uint8_t *bssid,
+                             const mv_scan_chan_t *chans, size_t count)
 {
     size_t total, off;
+    size_t i;
     int rc;
 
     if (ssid_len > MV_CMD_SCAN_MAX_SSID_LEN)
         return MV_EINVAL;
     if (ssid_len != 0u && !ssid)
         return MV_EINVAL;
-    if (channel == 0u)
+    if (chans == NULL || count == 0u || count > MV_CMD_SCAN_MAX_CHANNELS)
         return MV_EINVAL;
+    for (i = 0; i < count; i++) {
+        if (chans[i].channel == 0u)
+            return MV_EINVAL;
+    }
 
     /* fixed part + SSID TLV (header + max_ssid_length + ssid) + chan TLV */
     total = (size_t)MV_CMD_HDR_LEN + MV_CMD_SCAN_FIXED_LEN +
             MV_TLV_HDR_LEN + 1u + (size_t)ssid_len +
-            MV_TLV_HDR_LEN + MV_CMD_SCAN_CHAN_ENTRY_LEN;
+            MV_TLV_HDR_LEN + (size_t)MV_CMD_SCAN_CHAN_ENTRY_LEN * count;
 
     rc = mv_cmd_begin(buf, cap, total, MV_CMD_802_11_SCAN, seq);
     if (rc < 0)
         return rc;
 
     buf[MV_CMD_HDR_LEN] = bss_mode;
-    /* buf[9..14] stay zero: the bssid filter is "none". */
+    /* The firmware treats an all-zero address as "no filter"; mwifiex
+     * copies the configured specific BSSID into the same six bytes
+     * (scan.c:873-880). */
+    if (bssid != NULL)
+        mv_memcpy(buf + MV_CMD_HDR_LEN + 1, bssid, 6);
 
     off = (size_t)MV_CMD_HDR_LEN + MV_CMD_SCAN_FIXED_LEN;
 
@@ -221,15 +298,45 @@ int mv_cmd_802_11_scan(uint8_t *buf, size_t cap, uint16_t seq,
     off += MV_TLV_HDR_LEN + 1u + (size_t)ssid_len;
 
     mv_put_le16(buf + off, MV_TLV_TYPE_CHANLIST);
-    mv_put_le16(buf + off + 2, (uint16_t)MV_CMD_SCAN_CHAN_ENTRY_LEN);
-    buf[off + 4] = (uint8_t)((channel <= MV_CMD_SCAN_2GHZ_MAX_CHANNEL)
+    mv_put_le16(buf + off + 2,
+                (uint16_t)(MV_CMD_SCAN_CHAN_ENTRY_LEN * count));
+    off += MV_TLV_HDR_LEN;
+
+    for (i = 0; i < count; i++) {
+        uint8_t mode = (uint8_t)MV_CMD_SCAN_CHAN_MODE_DISABLE_FILT;
+        uint16_t dwell = chans[i].dwell_ms;
+        uint8_t *entry = buf + off + (size_t)MV_CMD_SCAN_CHAN_ENTRY_LEN * i;
+
+        entry[0] = (uint8_t)((chans[i].channel <= MV_CMD_SCAN_2GHZ_MAX_CHANNEL)
                                  ? MV_CMD_SCAN_RADIO_2GHZ
                                  : MV_CMD_SCAN_RADIO_5GHZ);
-    buf[off + 5] = channel;
-    buf[off + 6] = (uint8_t)MV_CMD_SCAN_CHAN_MODE_DISABLE_FILT;
-    mv_put_le16(buf + off + 7, (uint16_t)MV_CMD_SCAN_TIME_ACTIVE_MS);
-    mv_put_le16(buf + off + 9, (uint16_t)MV_CMD_SCAN_TIME_ACTIVE_MS);
+        entry[1] = chans[i].channel;
+        if (chans[i].passive != 0u) {
+            mode |= (uint8_t)(MV_CMD_SCAN_CHAN_MODE_PASSIVE |
+                              MV_CMD_SCAN_CHAN_MODE_HIDDEN);
+            if (dwell == 0u)
+                dwell = (uint16_t)MV_CMD_SCAN_TIME_PASSIVE_MS;
+        } else if (dwell == 0u) {
+            dwell = (uint16_t)MV_CMD_SCAN_TIME_ACTIVE_MS;
+        }
+        entry[2] = mode;
+        mv_put_le16(entry + 3, dwell);
+        mv_put_le16(entry + 5, dwell);
+    }
     return rc;
+}
+
+int mv_cmd_802_11_scan(uint8_t *buf, size_t cap, uint16_t seq,
+                       const uint8_t *ssid, uint8_t ssid_len,
+                       uint8_t bss_mode, uint8_t channel)
+{
+    mv_scan_chan_t chan;
+
+    chan.channel = channel;
+    chan.passive = 0;
+    chan.dwell_ms = 0;
+    return mv_cmd_802_11_scan_multi(buf, cap, seq, ssid, ssid_len, bss_mode,
+                                    NULL, &chan, 1u);
 }
 
 /* ---------------------------------------------------------------------
@@ -354,6 +461,16 @@ int mv_cmd_key_material_gtk(uint8_t *buf, size_t cap, uint16_t seq,
  * carries are not part of this response at all; nothing in fw.h or in
  * mwifiex_ret_get_hw_spec() reads them, so they are reported as zero.
  */
+static uint64_t cmd_get_le64(const void *p)
+{
+    const uint8_t *b = (const uint8_t *)p;
+
+    return (uint64_t)b[0] | ((uint64_t)b[1] << 8) |
+           ((uint64_t)b[2] << 16) | ((uint64_t)b[3] << 24) |
+           ((uint64_t)b[4] << 32) | ((uint64_t)b[5] << 40) |
+           ((uint64_t)b[6] << 48) | ((uint64_t)b[7] << 56);
+}
+
 mv_status_t mv_rsp_get_hw_spec(const void *rsp, size_t len, mv_hw_spec_t *out)
 {
     const uint8_t *b = (const uint8_t *)rsp;
@@ -388,6 +505,64 @@ mv_status_t mv_rsp_get_hw_spec(const void *rsp, size_t len, mv_hw_spec_t *out)
     out->num_of_antenna =
         (uint8_t)(mv_get_le16(b + MV_HW_SPEC_OFF_ANTENNA) & 0x000fu);
     out->region_code = mv_get_le16(b + MV_HW_SPEC_OFF_REGION);
+    return MV_OK;
+}
+
+/* ---------------------------------------------------------------------
+ * 802_11_RSSI_INFO response parser
+ *
+ * host_cmd_ds_802_11_rssi_info_rsp (fw.h:1145-1158), 30 packed bytes:
+ *   +0 action, +2 ndata, +4 nbcn, then eight s16 readings:
+ *   data_rssi_last, data_nf_last, data_rssi_avg, data_nf_avg,
+ *   bcn_rssi_last, bcn_nf_last, bcn_rssi_avg, bcn_nf_avg,
+ *   and a le64 tsf_bcn at +22.
+ * mwifiex reads each reading as a signed value (main.h:558-562); a
+ * physical RSSI is negative dBm, so no conversion beyond sign extension is
+ * wanted here.
+ * ------------------------------------------------------------------ */
+mv_status_t mv_rsp_rssi_info(const void *rsp, size_t len, mv_rssi_info_t *out)
+{
+    const uint8_t *b = (const uint8_t *)rsp;
+
+    if (!b || !out)
+        return MV_EINVAL;
+    if (len < MV_RSSI_INFO_RSP_LEN)
+        return MV_EBADMSG;
+
+    out->action = mv_get_le16(b + 0);
+    out->ndata = mv_get_le16(b + 2);
+    out->nbcn = mv_get_le16(b + 4);
+    out->data_rssi_last = (int16_t)mv_get_le16(b + 6);
+    out->data_nf_last = (int16_t)mv_get_le16(b + 8);
+    out->data_rssi_avg = (int16_t)mv_get_le16(b + 10);
+    out->data_nf_avg = (int16_t)mv_get_le16(b + 12);
+    out->bcn_rssi_last = (int16_t)mv_get_le16(b + 14);
+    out->bcn_nf_last = (int16_t)mv_get_le16(b + 16);
+    out->bcn_rssi_avg = (int16_t)mv_get_le16(b + 18);
+    out->bcn_nf_avg = (int16_t)mv_get_le16(b + 20);
+    out->tsf_bcn = cmd_get_le64(b + 22);
+    return MV_OK;
+}
+
+/* ---------------------------------------------------------------------
+ * 802_11_MAC_ADDRESS response parser
+ *
+ * The body is the same action + address layout as the request
+ * (fw.h:1160-1163); mwifiex_ret_802_11_mac_address() copies the six bytes
+ * into priv->curr_addr without checking the action
+ * (sta_cmdresp.c:481-493).
+ * ------------------------------------------------------------------ */
+mv_status_t mv_rsp_802_11_mac_address(const void *rsp, size_t len,
+                                      uint8_t mac[6])
+{
+    const uint8_t *b = (const uint8_t *)rsp;
+
+    if (!b || !mac)
+        return MV_EINVAL;
+    if (len < 8u)
+        return MV_EBADMSG;
+
+    mv_memcpy(mac, b + 2, 6);
     return MV_OK;
 }
 

@@ -71,9 +71,10 @@ If `kmutil` refuses, the message is the diagnosis (unsigned, wrong identifier,
 unsatisfied `OSBundleLibraries`). Do not work around it by disabling a check
 that the kernel needs.
 
-Unload with `sudo kmutil unload -b com.marvell.airport` (identifier from
-`Info.plist`) — **confirm the identifier matches**, since unloading by bundle
-id is the only reliable way.
+Unload with `sudo kmutil unload -b org.marvellw8897.MarvellAirPort` (the
+identifier in `src/kext/Info.plist`) — **confirm it with
+`plutil -extract CFBundleIdentifier raw build/kext/MarvellAirPort.kext/Contents/Info.plist`**,
+since unloading by bundle id is the only reliable way.
 
 ## 4. What to capture, in order
 

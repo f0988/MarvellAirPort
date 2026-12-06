@@ -91,7 +91,10 @@ retransmit M1 when the 4-way handshake times out on its side.
 usable only if all of the following hold:
 
 * the SSID matches the requested one exactly (empty SSID is refused outright —
-  the driver is told what to join, it never guesses);
+  the driver is told what to join, it never guesses); the one exception is a
+  hidden AP, which the scan reports with `ssid_len == 0`, and which is accepted
+  only when the caller pinned its BSSID — the association still uses the
+  requested SSID;
 * if a BSSID was supplied, the BSSID matches it exactly (no fallback to another
   BSS: a pinned BSSID means the caller has a reason);
 * the BSS is infrastructure (`bss_type == 0`), not IBSS;

@@ -301,8 +301,8 @@ private:
     IOReturn handleScanResult(void *data);
     bool scanChannels(const uint8_t *channels, uint32_t count,
                       const uint8_t *ssid, uint8_t ssidLength);
-    bool scanOneChannel(uint8_t channel, const uint8_t *ssid,
-                        uint8_t ssidLength);
+    bool scanChannelBatch(const mv_scan_chan_t *channels, uint32_t count,
+                          const uint8_t *ssid, uint8_t ssidLength);
     void storeScanResponse(const uint8_t *response, uint32_t responseLength);
     void fillScanResult(apple80211_scan_result *result,
                         const mv_scan_entry &entry);

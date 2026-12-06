@@ -556,3 +556,247 @@ TEST_CASE(cmd_rsp_mac_control)
     CHECK_EQ(mv_rsp_mac_control(NULL, 0, &action), MV_ENOTSUP);
     CHECK_EQ(action, 0);
 }
+
+/* ---- multi-channel 802_11_SCAN ---------------------------------------- */
+
+TEST_CASE(cmd_scan_multi)
+{
+    uint8_t buf[96];
+    static const uint8_t ssid[3] = { 'n', 'e', 't' };
+    static const uint8_t bssid[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+    static const mv_scan_chan_t chans[3] = {
+        { 6, 0, 0 },       /* active, default 40 ms */
+        { 149, 1, 0 },     /* passive, default 110 ms */
+        { 1, 0, 128 }      /* active, explicit dwell */
+    };
+    static const uint8_t want[48] = {
+        0x06, 0x00,
+        0x30, 0x00,                 /* size 48 = 8 + 7 + 8 + 25         */
+        0x0b, 0x00,
+        0x00, 0x00,
+        0x01,                       /* bss_mode = INFRA                  */
+        0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,  /* specific BSSID filter    */
+        0x12, 0x01,                 /* WILDCARDSSID                      */
+        0x04, 0x00,                 /* len = 1 + 3                       */
+        0x00,                       /* directed SSID                     */
+        'n', 'e', 't',
+        0x01, 0x01,                 /* CHANLIST                          */
+        0x15, 0x00,                 /* len = 3 * 7 = 21                  */
+        0x00, 0x06, 0x02, 0x28, 0x00, 0x28, 0x00,  /* ch 6 active        */
+        0x01, 0x95, 0x13, 0x6e, 0x00, 0x6e, 0x00,  /* ch 149 passive     */
+        0x00, 0x01, 0x02, 0x80, 0x00, 0x80, 0x00   /* ch 1 dwell 128 ms  */
+    };
+    int n;
+
+    memset(buf, 0xa5, sizeof(buf));
+    n = mv_cmd_802_11_scan_multi(buf, sizeof(buf), 0x000bu, ssid, 3,
+                                 MV_BSS_MODE_INFRA, bssid, chans, 3);
+    CHECK_EQ(n, (int)sizeof(want));
+    check_bytes("scan multi", buf, want, sizeof(want));
+    CHECK(unchanged_after(buf, sizeof(want), sizeof(buf), 0xa5));
+
+    /* The single-channel wrapper is exactly the same command with one
+     * active channel and no BSSID filter. */
+    {
+        mv_scan_chan_t one = { 6, 0, 0 };
+        uint8_t one_buf[64];
+
+        memset(one_buf, 0xa5, sizeof(one_buf));
+        n = mv_cmd_802_11_scan_multi(one_buf, sizeof(one_buf), 0x000bu,
+                                     ssid, 3, MV_BSS_MODE_INFRA, NULL,
+                                     &one, 1);
+        CHECK_EQ(n, 34);
+        CHECK_EQ(mv_get_le16(one_buf + 15), MV_TLV_TYPE_WILDCARDSSID);
+        CHECK(unchanged_after(one_buf, 34, sizeof(one_buf), 0xa5));
+    }
+}
+
+TEST_CASE(cmd_scan_multi_invalid)
+{
+    uint8_t buf[96];
+    uint8_t copy[96];
+    static const mv_scan_chan_t good = { 6, 0, 0 };
+    static const mv_scan_chan_t zero = { 0, 0, 0 };
+    mv_scan_chan_t many[MV_CMD_SCAN_MAX_CHANNELS + 1];
+    size_t i;
+
+    for (i = 0; i < MV_ARRAY_SIZE(many); i++) {
+        many[i].channel = 1;
+        many[i].passive = 0;
+        many[i].dwell_ms = 0;
+    }
+
+    memset(buf, 0x5a, sizeof(buf));
+    memcpy(copy, buf, sizeof(buf));
+
+    CHECK_EQ(mv_cmd_802_11_scan_multi(buf, sizeof(buf), 1u, NULL, 0,
+                                      MV_BSS_MODE_ANY, NULL, NULL, 1),
+             MV_EINVAL);
+    CHECK_EQ(mv_cmd_802_11_scan_multi(buf, sizeof(buf), 1u, NULL, 0,
+                                      MV_BSS_MODE_ANY, NULL, &good, 0),
+             MV_EINVAL);
+    CHECK_EQ(mv_cmd_802_11_scan_multi(buf, sizeof(buf), 1u, NULL, 0,
+                                      MV_BSS_MODE_ANY, NULL, many,
+                                      MV_ARRAY_SIZE(many)),
+             MV_EINVAL);
+    CHECK_EQ(mv_cmd_802_11_scan_multi(buf, sizeof(buf), 1u, NULL, 0,
+                                      MV_BSS_MODE_ANY, NULL, &zero, 1),
+             MV_EINVAL);
+    CHECK_EQ(mv_cmd_802_11_scan_multi(buf, sizeof(buf), 1u, NULL, 1,
+                                      MV_BSS_MODE_ANY, NULL, &good, 1),
+             MV_EINVAL);
+    CHECK_EQ(mv_cmd_802_11_scan_multi(buf, sizeof(buf), 1u, NULL,
+                                      MV_CMD_SCAN_MAX_SSID_LEN + 1u,
+                                      MV_BSS_MODE_ANY, NULL, &good, 1),
+             MV_EINVAL);
+    CHECK(memcmp(buf, copy, sizeof(buf)) == 0);
+
+    /* Wildcard + one channel is 31 bytes; exact fit and one byte short. */
+    CHECK_EQ(mv_cmd_802_11_scan_multi(buf, 30u, 1u, NULL, 0,
+                                      MV_BSS_MODE_ANY, NULL, &good, 1),
+             MV_ENOSPC);
+    CHECK_EQ(mv_cmd_802_11_scan_multi(buf, 31u, 1u, NULL, 0,
+                                      MV_BSS_MODE_ANY, NULL, &good, 1),
+             31);
+}
+
+/* ---- 802_11_RSSI_INFO response parser ---------------------------------- */
+
+TEST_CASE(cmd_rsp_rssi_info)
+{
+    uint8_t body[MV_RSSI_INFO_RSP_LEN + 4];
+    mv_rssi_info_t info;
+
+    memset(body, 0, sizeof(body));
+    mv_put_le16(body + 0, 0x0000);          /* action GET                 */
+    mv_put_le16(body + 2, 8);               /* ndata average factor       */
+    mv_put_le16(body + 4, 8);               /* nbcn average factor        */
+    mv_put_le16(body + 6, (uint16_t)-55);   /* data_rssi_last             */
+    mv_put_le16(body + 8, (uint16_t)-95);   /* data_nf_last               */
+    mv_put_le16(body + 10, (uint16_t)-60);  /* data_rssi_avg              */
+    mv_put_le16(body + 12, (uint16_t)-96);  /* data_nf_avg                */
+    mv_put_le16(body + 14, (uint16_t)-50);  /* bcn_rssi_last              */
+    mv_put_le16(body + 16, (uint16_t)-96);  /* bcn_nf_last                */
+    mv_put_le16(body + 18, (uint16_t)-52);  /* bcn_rssi_avg               */
+    mv_put_le16(body + 20, (uint16_t)-97);  /* bcn_nf_avg                 */
+    /* tsf_bcn, le64 at +22 */
+    body[22] = 0x88; body[23] = 0x77; body[24] = 0x66; body[25] = 0x55;
+    body[26] = 0x44; body[27] = 0x33; body[28] = 0x22; body[29] = 0x11;
+
+    memset(&info, 0xee, sizeof(info));
+    CHECK_EQ(mv_rsp_rssi_info(body, sizeof(body), &info), MV_OK);
+    CHECK_EQ(info.action, 0);
+    CHECK_EQ(info.ndata, 8);
+    CHECK_EQ(info.nbcn, 8);
+    CHECK_EQ(info.data_rssi_last, -55);
+    CHECK_EQ(info.data_nf_last, -95);
+    CHECK_EQ(info.data_rssi_avg, -60);
+    CHECK_EQ(info.data_nf_avg, -96);
+    CHECK_EQ(info.bcn_rssi_last, -50);
+    CHECK_EQ(info.bcn_nf_last, -96);
+    CHECK_EQ(info.bcn_rssi_avg, -52);
+    CHECK_EQ(info.bcn_nf_avg, -97);
+    CHECK(info.tsf_bcn == 0x1122334455667788ull);
+
+    /* The fixed fields are at the front; a trailing TLV is harmless. */
+    CHECK_EQ(mv_rsp_rssi_info(body, MV_RSSI_INFO_RSP_LEN, &info), MV_OK);
+    CHECK_EQ(info.tsf_bcn, 0x1122334455667788ull);
+}
+
+TEST_CASE(cmd_rsp_rssi_info_bad)
+{
+    uint8_t body[MV_RSSI_INFO_RSP_LEN];
+    mv_rssi_info_t info;
+
+    memset(body, 0, sizeof(body));
+    CHECK_EQ(mv_rsp_rssi_info(NULL, 0, &info), MV_EINVAL);
+    CHECK_EQ(mv_rsp_rssi_info(body, sizeof(body), NULL), MV_EINVAL);
+    CHECK_EQ(mv_rsp_rssi_info(body, MV_RSSI_INFO_RSP_LEN - 1u, &info),
+             MV_EBADMSG);
+}
+
+/* ---- 802_11_MAC_ADDRESS / MAC_MULTICAST_ADR --------------------------- */
+
+TEST_CASE(cmd_mac_address)
+{
+    uint8_t buf[MV_CMD_MAC_ADDRESS_LEN + 8];
+    uint8_t rsp[8];
+    uint8_t mac[6];
+    static const uint8_t addr[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    int n;
+
+    memset(buf, 0xa5, sizeof(buf));
+    n = mv_cmd_802_11_mac_address(buf, sizeof(buf), 0x0006u,
+                                  MV_ACT_GEN_GET, NULL);
+    CHECK_EQ(n, MV_CMD_MAC_ADDRESS_LEN);
+    CHECK_EQ(mv_get_le16(buf), MV_CMD_802_11_MAC_ADDRESS);
+    CHECK_EQ(mv_get_le16(buf + 2), MV_CMD_MAC_ADDRESS_LEN);
+    CHECK_EQ(mv_get_le16(buf + 8), MV_ACT_GEN_GET);
+    CHECK(unchanged_after(buf, MV_CMD_MAC_ADDRESS_LEN, sizeof(buf), 0xa5));
+
+    memset(buf, 0xa5, sizeof(buf));
+    n = mv_cmd_802_11_mac_address(buf, sizeof(buf), 0x0007u,
+                                  MV_ACT_GEN_SET, addr);
+    CHECK_EQ(n, MV_CMD_MAC_ADDRESS_LEN);
+    CHECK_EQ(mv_get_le16(buf + 8), MV_ACT_GEN_SET);
+    CHECK_MEM(buf + 10, addr, sizeof(addr));
+
+    CHECK_EQ(mv_cmd_802_11_mac_address(buf, sizeof(buf), 1u,
+                                       MV_ACT_GEN_SET, NULL),
+             MV_EINVAL);
+    CHECK_EQ(mv_cmd_802_11_mac_address(buf, MV_CMD_MAC_ADDRESS_LEN - 1u, 1u,
+                                       MV_ACT_GEN_GET, NULL),
+             MV_ENOSPC);
+    CHECK_EQ(mv_cmd_802_11_mac_address(NULL, 0, 1u, MV_ACT_GEN_GET, NULL),
+             MV_EINVAL);
+
+    /* Response body: action + echoed address. */
+    memset(rsp, 0, sizeof(rsp));
+    mv_put_le16(rsp, MV_ACT_GEN_GET);
+    mv_memcpy(rsp + 2, addr, sizeof(addr));
+    memset(mac, 0, sizeof(mac));
+    CHECK_EQ(mv_rsp_802_11_mac_address(rsp, sizeof(rsp), mac), MV_OK);
+    CHECK_MEM(mac, addr, sizeof(addr));
+    CHECK_EQ(mv_rsp_802_11_mac_address(rsp, 7u, mac), MV_EBADMSG);
+    CHECK_EQ(mv_rsp_802_11_mac_address(NULL, 0, mac), MV_EINVAL);
+    CHECK_EQ(mv_rsp_802_11_mac_address(rsp, sizeof(rsp), NULL), MV_EINVAL);
+}
+
+TEST_CASE(cmd_mac_multicast)
+{
+    uint8_t buf[256];
+    uint8_t macs[6 * 3] = {
+        0x01, 0x00, 0x5e, 0x00, 0x00, 0x01,
+        0x01, 0x00, 0x5e, 0x00, 0x00, 0x02,
+        0x01, 0x00, 0x5e, 0x00, 0x00, 0x03
+    };
+    int n;
+
+    memset(buf, 0xa5, sizeof(buf));
+    n = mv_cmd_mac_multicast_adr(buf, sizeof(buf), 0x0009u, MV_ACT_GEN_SET,
+                                 macs, 3);
+    CHECK_EQ(n, (int)(MV_CMD_MAC_MULTICAST_FIXED_LEN + 3u * 6u));
+    CHECK_EQ(mv_get_le16(buf), MV_CMD_MAC_MULTICAST_ADR);
+    CHECK_EQ(mv_get_le16(buf + 2), n);
+    CHECK_EQ(mv_get_le16(buf + 8), MV_ACT_GEN_SET);
+    CHECK_EQ(mv_get_le16(buf + 10), 3);
+    CHECK_MEM(buf + MV_CMD_MAC_MULTICAST_FIXED_LEN, macs, sizeof(macs));
+    CHECK(unchanged_after(buf, (size_t)n, sizeof(buf), 0xa5));
+
+    /* An empty list is a valid "clear the filter" command. */
+    memset(buf, 0xa5, sizeof(buf));
+    n = mv_cmd_mac_multicast_adr(buf, sizeof(buf), 0x000au, MV_ACT_GEN_SET,
+                                 NULL, 0);
+    CHECK_EQ(n, (int)MV_CMD_MAC_MULTICAST_FIXED_LEN);
+    CHECK_EQ(mv_get_le16(buf + 10), 0);
+
+    CHECK_EQ(mv_cmd_mac_multicast_adr(buf, sizeof(buf), 1u, MV_ACT_GEN_SET,
+                                      NULL, 1),
+             MV_EINVAL);
+    CHECK_EQ(mv_cmd_mac_multicast_adr(buf, sizeof(buf), 1u, MV_ACT_GEN_SET,
+                                      macs, MV_CMD_MAC_MULTICAST_MAX + 1u),
+             MV_EINVAL);
+    CHECK_EQ(mv_cmd_mac_multicast_adr(buf, 23u, 1u, MV_ACT_GEN_SET,
+                                      macs, 2),
+             MV_ENOSPC);
+}

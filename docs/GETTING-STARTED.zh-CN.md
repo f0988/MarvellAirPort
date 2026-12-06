@@ -1,0 +1,552 @@
+# MarvellAirPort 上手教程（简体中文）
+
+> **先读这段。** 这是一个仍在开发中的项目：可移植驱动核心已经实现并有主机测试，
+> 但 macOS kext 层从未在真实硬件上验证过，`docs/ACCEPTANCE.md` 里的 8 条验收标准
+> **目前全部未验证**。本教程教你如何构建、测试、尝试加载以及采集证据；它**不**承诺
+> 装完就能连 Wi-Fi。任何“成功”的结论都必须以 `docs/ACCEPTANCE.md` 要求的证据为准。
+
+本教程分三条路线：
+
+| 路线 | 需要什么 | 你能得到什么 |
+|---|---|---|
+| A. 主机核心 | Windows / Linux / macOS，CMake、C 编译器、Python 3 | 构建并运行 3000+ 项主机测试、静态一致性检查、固件镜像解析 |
+| B. 编译 kext | macOS 15 + Xcode 16.x 命令行工具，Intel x86_64 目标 | `build/kext/MarvellAirPort.kext`，结构检查与签名 |
+| C. 上机试验 | Surface Pro 6、macOS 15/OpenCore、88W8897、固件 blob | 加载驱动并按顺序采集日志与系统状态 |
+
+---
+
+## 0. 当前状态与边界
+
+- 目标硬件：Microsoft Surface Pro 6，Marvell Avastar 88W8897（PCIe，
+  `11ab:2b38`）。
+- 目标系统：macOS Sequoia 15.x，Intel x86_64，通过 OpenCore/OCLP 安装。
+- 固件：`pcie8897_uapsta.bin`（B0，chip rev `0x1200`）或
+  `pcie8897_uapsta_a0.bin`（A0，`0x1100`）。仓库**不附带**固件。
+- 私有 API：`IO80211Controller`、`IO80211Interface`、`apple80211_*` 都是 Apple
+  私有接口，需要放宽 SIP/AMFI，且可能随 macOS 版本失效。
+- 不要用“界面里出现 Wi-Fi”“扫描到 SSID”单独证明驱动可用；必须同时看到驱动日志、
+  `kmutil showloaded`、`ioreg` 和真实的扫描/关联记录。
+
+---
+
+## 1. 准备环境
+
+### 1.1 主机核心（路线 A）
+
+- CMake ≥ 3.16。
+- 任意 C99 编译器：
+  - Windows：MinGW-w64（推荐）或 MSVC；
+  - Linux/macOS：gcc 或 clang。
+- Python 3（运行 `scripts/check-surface.py`）。
+- 可选：CMake 的 `ctest`。
+
+Windows 下如果使用 MinGW，确认：
+
+```powershell
+cmake --version
+gcc --version
+python --version
+```
+
+### 1.2 编译 kext（路线 B）
+
+- macOS 15（CI 使用 macOS 15 + Xcode 16.4）。
+- Xcode 命令行工具，且已选择正确的开发者目录：
+
+```sh
+xcode-select -p
+xcrun --sdk macosx --show-sdk-path
+```
+
+- **Kernel.framework 头文件**。kext 需要 `IOKit/IOCommandGate.h` 等内核头，
+  它们位于 SDK 的 `System/Library/Frameworks/Kernel.framework/Headers`。
+  先检查：
+
+```sh
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+ls "$SDK/System/Library/Frameworks/Kernel.framework/Headers/IOKit/IOCommandGate.h"
+```
+
+如果文件不存在，安装与当前 macOS 版本匹配的 **Kernel Debug Kit (KDK)**。
+`scripts/build-kext.sh` 会自动在下面两个位置查找：
+
+```text
+$SDK/System/Library/Frameworks/Kernel.framework
+/Library/Developer/KDKs/KDK_*.kdk/System/Library/Frameworks/Kernel.framework
+```
+
+也可以手动确认 KDK：
+
+```sh
+ls -d /Library/Developer/KDKs/KDK_*.kdk
+```
+
+- 目标架构是 **x86_64**（Intel kext）。Apple Silicon 机器可以交叉编译，但最终
+  只能加载到 Intel 目标机上。
+
+### 1.3 上机（路线 C）
+
+- 一台已装好 macOS 15 的 Surface Pro 6，OpenCore 能正常启动。
+- 一个**已知可启动的 U 盘**，里面有当前 `config.plist` 的备份；错误的 kext 配置
+  可能导致无法启动。
+- 固件 blob（见下一节）。
+
+---
+
+## 2. 获取代码与固件
+
+进入仓库根目录：
+
+```sh
+cd /path/to/MarvellW8897
+```
+
+### 2.1 放置固件
+
+从设备厂商包或 Linux firmware 包取得 8897 固件，放到：
+
+```text
+firmware/pcie8897_uapsta.bin       # B0，通常先试这个
+# 或
+firmware/pcie8897_uapsta_a0.bin    # A0
+```
+
+`firmware/*.bin` 已在 `.gitignore` 中，**不要提交固件**。
+
+如果不确定卡是 A0 还是 B0：先按 B0 构建；驱动 probe 失败时再换 A0。芯片版本
+可从寄存器 `0xC58` 读取（先写 `0x80C00000` 再读回），细节见
+`firmware/README.md`。
+
+### 2.2 可选：先检查固件结构
+
+在路线 A 构建完成后运行：
+
+```sh
+./build/mv_fwinfo firmware/pcie8897_uapsta.bin
+```
+
+Windows：
+
+```powershell
+.\build\mv_fwinfo.exe firmware\pcie8897_uapsta.bin
+```
+
+它只做结构检查：记录链、段边界、payload 偏移；不验证 CRC，也不证明固件能被硬件接受。
+
+---
+
+## 3. 路线 A：构建并测试可移植核心
+
+### 3.1 配置与编译
+
+Windows（MinGW）：
+
+```powershell
+cmake -S . -B build -G "MinGW Makefiles"
+cmake --build build
+```
+
+Linux/macOS：
+
+```sh
+cmake -S . -B build -G "Unix Makefiles"
+cmake --build build
+```
+
+如果 `build/` 已用别的生成器配置过，换一个目录，例如 `build-core`，避免
+CMake 报生成器不匹配。
+
+### 3.2 运行测试
+
+Windows：
+
+```powershell
+.\build\mv_tests.exe
+ctest --test-dir build --output-on-failure
+```
+
+Linux/macOS：
+
+```sh
+./build/mv_tests
+ctest --test-dir build --output-on-failure
+```
+
+`ctest --test-dir` 需要 CMake 3.20 及以上；旧版本可进入 `build/` 后运行
+`ctest --output-on-failure`。直接运行 `mv_tests` 也足够。
+
+预期最后一行类似：
+
+```text
+N checks, 0 failures
+```
+
+并返回退出码 0。测试数量会随固件是否存在而变化（`tests/test_fw_real.c` 在
+`firmware/pcie8897_uapsta.bin` 存在时会多跑真实镜像检查），不要死记某个数字。
+
+### 3.3 静态一致性检查
+
+这些检查不需要 macOS，也不需要编译器：
+
+```sh
+python3 scripts/check-surface.py --self-test
+python3 scripts/check-surface.py
+```
+
+Windows 上如果只有 `python`：
+
+```powershell
+python scripts/check-surface.py --self-test
+python scripts/check-surface.py
+```
+
+预期：
+
+```text
+self-test ok: all 4 mistake classes detected
+0 finding(s) over 6 source(s), ... core prototype(s), ... Apple symbols
+```
+
+它检查四类错误：kext 拼错核心符号、核心函数参数个数不对、`MV_LOG*` 格式串与参数
+不匹配、使用了 `include/Airport/` 未声明的 Apple 符号。它**不是编译器**，不检查
+类型，也不理解 IOKit。
+
+---
+
+## 4. 路线 B：在 macOS 上编译 kext
+
+> 这一层在 CI 中仍在修编译错误。第一次运行很可能失败；请保留完整日志，不要为了
+> “通过”而删掉检查。`--keep-going` 会尽量一次列出所有翻译单元的错误。
+
+### 4.1 生成固件 C 数组
+
+kext 通过 `mv_fw_8897_bin[]` / `mv_fw_8897_bin_len` 引用固件。先生成
+`src/kext/mv_fw_blob.c`（该文件已被 `.gitignore` 忽略）：
+
+```sh
+python3 - <<'PY'
+src = 'firmware/pcie8897_uapsta.bin'
+dst = 'src/kext/mv_fw_blob.c'
+data = open(src, 'rb').read()
+with open(dst, 'w') as f:
+    f.write('/* generated from %s — SPDX-License-Identifier: GPL-2.0-or-later */\n' % src)
+    f.write('#include <stdint.h>\n')
+    f.write('const uint8_t mv_fw_8897_bin[] = {\n')
+    for off in range(0, len(data), 16):
+        f.write('    ' + ','.join('0x%02x' % b for b in data[off:off+16]) + ',\n')
+    f.write('};\n')
+    f.write('const uint32_t mv_fw_8897_bin_len = %d;\n' % len(data))
+PY
+```
+
+`scripts/build-kext.sh` 会自动编译 `src/kext/*.c`，所以生成后不需要改脚本。
+不生成也能链接（符号是 `weak_import`），但 `start()` 会因找不到固件而失败，
+Wi-Fi 不会出现。
+
+### 4.2 构建
+
+```sh
+bash scripts/build-kext.sh --keep-going
+```
+
+常用参数：
+
+- `--keep-going`：某个文件失败后继续编译其他文件，最后一次报告所有错误；
+- `--verbose`：打印每个 `clang` / `clang++` 命令。
+
+成功时最后会看到：
+
+```text
+== done: .../build/kext/MarvellAirPort.kext
+```
+
+如果失败，先看第一个 `error:`，再对照第 7 节排查。
+
+### 4.3 结构检查
+
+```sh
+bash scripts/check-kext.sh
+```
+
+它会检查：
+
+- bundle、`Info.plist`、可执行文件存在；
+- `plutil -lint` 通过；
+- 二进制是 `MH_KEXT_BUNDLE`；
+- `CFBundleIdentifier` 非空；
+- PCI personality 匹配 `0x2b3811ab`；
+- `OSBundleLibraries` 包含 IOKit、libkern、IOPCIFamily、IONetworkingFamily、
+  IO80211FamilyLegacy；
+- 没有泄漏宿主 libc 符号（`printf`/`malloc` 等）。
+
+成功最后一行：
+
+```text
+all structural checks passed
+```
+
+这些只是结构检查，不证明能加载或工作。
+
+### 4.4 签名
+
+放宽 AMFI 后，ad-hoc 签名通常够用：
+
+```sh
+codesign --force --deep --sign - build/kext/MarvellAirPort.kext
+```
+
+检查签名信息：
+
+```sh
+codesign -dv --verbose=4 build/kext/MarvellAirPort.kext
+```
+
+### 4.5 检查产物
+
+```sh
+file build/kext/MarvellAirPort.kext/Contents/MacOS/MarvellAirPort
+plutil -p build/kext/MarvellAirPort.kext/Contents/Info.plist
+```
+
+`file` 应显示 `Mach-O 64-bit kext bundle x86_64`。
+
+---
+
+## 5. 路线 C：安装并加载到 Surface Pro 6
+
+> 以下步骤来自 `docs/HARDWARE-SETUP.md`，全部属于**未在真机执行过**的 runbook。
+> 操作前先备份 OpenCore 的 `config.plist` 到 U 盘。
+
+### 5.1 放宽 AMFI / SIP
+
+先确认当前状态：
+
+```sh
+nvram boot-args
+csrutil status
+nvram csr-active-config
+```
+
+要求：
+
+- `boot-args` 包含 `amfi_get_out_of_my_way=1`（OCLP 在非 Apple 硬件上通常已设置）；
+- SIP 已按 OCLP 的方式放宽（常见 `csr-active-config` 为 `EF0F0000`，以你的
+  OpenCore 配置为准）。
+
+如果不满足，修改 OpenCore 的 `NVRAM` 配置并重启。不要把“关掉所有安全检查”当作
+解决方案；只放宽加载这个 kext 所必需的部分。
+
+### 5.2 方式一：OpenCore 注入（推荐，可复现）
+
+1. 把整个 bundle 复制到：
+
+   ```text
+   EFI/OC/Kexts/MarvellAirPort.kext
+   ```
+
+2. 编辑 `config.plist` 的 `Kernel -> Add`，新增一项：
+
+   | 键 | 值 |
+   |---|---|
+   | `BundlePath` | `MarvellAirPort.kext` |
+   | `ExecutablePath` | `Contents/MacOS/MarvellAirPort` |
+   | `PlistPath` | `Contents/Info.plist` |
+   | `Enabled` | `true` |
+   | `Arch` | `x86_64` |
+
+   `MinKernel` / `MaxKernel` 可留空。不要把这个 kext 加到 `Kernel -> Block`。
+
+3. 重启，然后按 5.4 检查。
+
+### 5.3 方式二：临时加载（仅用于迭代）
+
+```sh
+sudo kmutil load -p build/kext/MarvellAirPort.kext
+```
+
+macOS 15 可能拒绝这种按路径加载的方式；如果被拒绝，用 5.2 的 OpenCore 注入，
+不要反复尝试绕过签名/依赖检查。加载后检查：
+
+```sh
+kmutil showloaded | grep -i marvell
+```
+
+卸载（bundle id 来自 `src/kext/Info.plist`）：
+
+```sh
+sudo kmutil unload -b org.marvellw8897.MarvellAirPort
+```
+
+如果 `kmutil` 报 unsigned、wrong identifier 或 unsatisfied `OSBundleLibraries`，
+那条消息就是诊断，不要删检查来“修好”它。
+
+### 5.4 加载后的第一轮检查
+
+```sh
+kmutil showloaded | grep -i marvell
+ioreg -r -n MarvellAirPort -l
+ioreg -p IOService -n IOPCIDevice
+```
+
+- `kmutil showloaded` 有输出：kext 至少被内核接受。
+- `ioreg` 出现 `MarvellAirPort`：personality 匹配到了 PCI 设备。
+- 接下来看驱动日志：
+
+```sh
+log show --last 5m --predicate 'process == "kernel"' | grep -iE 'marvell|airport'
+```
+
+重点找：PCIe BAR 映射、固件下载、HW spec、MAC 地址、第一条失败原因。
+
+---
+
+## 6. 采证：怎样判断“真的工作了”
+
+按顺序保存原始输出，不要只截一张“已连接”的图。
+
+```sh
+# 1. 驱动是否加载
+kmutil showloaded | grep -i marvell
+
+# 2. 驱动自己的日志（固件下载、bring-up、关联、密钥）
+log show --last 5m --predicate 'process == "kernel"' | grep -iE 'marvell|airport'
+
+# 3. PCI 设备与驱动对象
+ioreg -r -n MarvellAirPort -l
+ioreg -p IOService -n IOPCIDevice
+
+# 4. 是否出现原生 Wi-Fi 硬件端口
+networksetup -listallhardwareports
+ifconfig -l
+
+# 5. 扫描（airport 在新系统中可能已被移除或行为变化）
+airport -s
+# 如果 airport 不存在，可用图形界面的「无线诊断」查看，或直接以驱动日志中的
+# SCAN 请求 / SCAN_RESULT 为准（见第 6 节）
+```
+
+判定标准（与 `docs/ACCEPTANCE.md` 一致）：
+
+| 现象 | 不能证明什么 | 需要同时看到什么 |
+|---|---|---|
+| 界面出现 Wi-Fi | 驱动已关联 | 驱动日志里的 bring-up、`setSCAN_REQ` / `SCAN_RESULT` |
+| 扫描到 SSID | 扫描是实时的 | 新鲜的扫描请求、匹配的 BSSID/RSSI、手机也能看到同一网络 |
+| UI 显示“已连接” | 4-way handshake 成功 | EAPOL 日志、`install_ptk`、`install_gtk`、密钥被接受 |
+| DHCP 拿到地址 | 流量走的是这张卡 | `ifconfig enX` 的 BSSID 与驱动日志一致，网关 ARP/`ping` 成功 |
+| `enN` 存在 | 驱动还活着 | 同一秒的 `kmutil showloaded` 和驱动日志 |
+
+完整验收表见 `docs/ACCEPTANCE.md`；目前 8 条全部是 **not verified**。
+
+---
+
+## 7. 常见问题
+
+### 7.1 `error: a kernel extension can only be built on macOS`
+
+`scripts/build-kext.sh` 只能在 Darwin 上运行。Windows 上请走路线 A；kext 必须
+在 macOS 上编译。
+
+### 7.2 `'IOKit/IOCommandGate.h' file not found`
+
+SDK 里没有 Kernel.framework 内核头。安装匹配的 KDK，或确认
+`xcrun --sdk macosx --show-sdk-path` 指向正确的 Xcode。脚本会回退到
+`/Library/Developer/KDKs/KDK_*.kdk`。
+
+### 7.3 编译报 `-Werror` / 大量错误
+
+使用：
+
+```sh
+bash scripts/build-kext.sh --keep-going
+```
+
+把完整日志保存下来。当前 kext 层仍在修编译，失败是正常阶段，不要通过删除
+`-Werror` 或检查脚本来“通过”。
+
+### 7.4 `check-kext.sh` 说 bundle missing / not MH_KEXT_BUNDLE
+
+构建没有成功，或链接步骤失败。先看 `build-kext.sh` 的输出；不要只跑
+`check-kext.sh`。
+
+### 7.5 `kmutil load` 被拒绝
+
+常见原因：
+
+- 未放宽 AMFI/SIP；
+- 签名不被接受；
+- `OSBundleLibraries` 依赖不满足；
+- bundle id 或架构不匹配；
+- 加载的是 arm64 而不是 x86_64。
+
+先看 `log show` 里的拒绝原因和 `kmutil` 的原始报错。
+
+### 7.6 加载后没有 Wi-Fi 接口
+
+按顺序查：
+
+1. `kmutil showloaded | grep -i marvell` 是否真的加载；
+2. `ioreg -r -n MarvellAirPort -l` 是否出现；
+3. 驱动日志是否报 BAR 映射失败、work loop 为空、固件缺失；
+4. 如果日志说固件缺失，确认 `firmware/pcie8897_uapsta.bin` 存在，并重新生成
+   `src/kext/mv_fw_blob.c`、重新构建。
+
+### 7.7 加载时 panic
+
+用备份的 OpenCore 配置启动，移除 kext 条目，然后收集 panic 日志：
+`/Library/Logs/DiagnosticReports/` 或 `nvram` 里的 `panic` 输出。`start()` 中的
+panic 常见于 BAR2 映射失败或 NULL work loop；驱动在日志里通常会先打印原因。
+
+### 7.8 卸载后 `enN` 还在
+
+不要因此认为驱动仍在工作。以 `kmutil showloaded` 和驱动日志为准；接口对象可能
+比 kext 活得更久。
+
+---
+
+## 8. 最短命令清单
+
+Windows（核心测试）：
+
+```powershell
+cmake -S . -B build -G "MinGW Makefiles"
+cmake --build build
+.\build\mv_tests.exe
+python scripts/check-surface.py --self-test
+python scripts/check-surface.py
+```
+
+macOS（kext）：
+
+```sh
+# 1. 放好 firmware/pcie8897_uapsta.bin
+# 2. 生成 src/kext/mv_fw_blob.c（见 4.1）
+bash scripts/build-kext.sh --keep-going
+bash scripts/check-kext.sh
+codesign --force --deep --sign - build/kext/MarvellAirPort.kext
+```
+
+Surface Pro 6（加载与检查）：
+
+```sh
+sudo kmutil load -p build/kext/MarvellAirPort.kext
+kmutil showloaded | grep -i marvell
+ioreg -r -n MarvellAirPort -l
+log show --last 5m --predicate 'process == "kernel"' | grep -iE 'marvell|airport'
+sudo kmutil unload -b org.marvellw8897.MarvellAirPort
+```
+
+---
+
+## 9. 接下来读什么
+
+| 文档 | 用途 |
+|---|---|
+| `README.md` | 项目范围、限制、模块地图 |
+| `docs/ARCHITECTURE.md` | 分层、bring-up 顺序、私有 API 策略 |
+| `docs/HARDWARE-SETUP.md` | 上机 runbook 与取证顺序 |
+| `docs/ACCEPTANCE.md` | 8 条验收标准与“看似成功”的陷阱 |
+| `docs/PHASE-02-PCIE-FIRMWARE.md` | PCIe 与固件下载 |
+| `docs/PHASE-04-SCAN.md` | 扫描结果解析 |
+| `docs/PHASE-05-ASSOCIATION.md` / `PHASE-05-STATION.md` | 关联与 WPA2 状态机 |
+| `docs/PHASE-07-IO80211.md` | IO80211 私有接口风险 |
+| `src/kext/README.md` | kext 层结构、编译参数、固件嵌入 |

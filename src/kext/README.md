@@ -220,9 +220,12 @@ with open(dst, 'w') as f:
 PY
 ```
 
-The controller declares the two symbols `__attribute__((weak_import))`, so a
-build without the blob still links; `start()` then fails with a log message
-naming the file instead of trapping on a missing symbol.
+`scripts/build-kext.sh` compiles `src/kext/*.c` automatically, so the generated
+file is picked up without a separate build step; it is also git-ignored because
+it contains the vendor firmware bytes verbatim. The controller declares the two
+symbols `__attribute__((weak_import))`, so a build without the blob still links;
+`start()` then fails with a log message naming the file instead of trapping on a
+missing symbol.
 
 ## Checks that run without a compiler
 
@@ -393,8 +396,9 @@ resolve library" and the fix is the identifier, not the code.
   `installKeys`, `wpaNonce`, `wpaSendFrame`, `fWpa`, `fPmk`, `findScanEntry`,
   `MV_WPA_`) : none. The old inline handshake is deleted, not flagged off.
 * The host suite the machine is tested by is green and was run from this tree:
-  `cmake --build build && ./build/mv_tests.exe` → **3271 checks, 0 failures**
-  (35 station tests included). Nothing in this task required a core change.
+  `cmake --build build && ./build/mv_tests.exe` → **3401 checks, 0 failures**
+  (36 station tests included). The core gained `mv_cmd_802_11_scan_multi()` and
+  `mv_rsp_rssi_info()` for the batch scan and fresh-RSSI paths in this layer.
 * Every method defined in `MarvellAirPort.cpp` is declared in `MarvellAirPort.hpp`
   with a matching signature, and every `fInterface->…()` call resolves to a
   declaration in `MarvellAirPortInterface.hpp` (checked by name, mechanically).
@@ -481,9 +485,11 @@ resolve library" and the fix is the identifier, not the code.
   and `handleAssociate()` says so in the log instead of failing silently.
 * **Raw 64-hex PSKs.** `APPLE80211_IOC_CIPHER_KEY` accepts a passphrase only;
   `mv_station_connect()` is PBKDF2-only, so a raw PSK has no path through it.
-* **DFS scanning.** The channels are advertised but not actively scanned: the
-  scan builder always uses the active dwell time and active scanning on DFS is
-  not permitted.
+* **DFS scanning.** The channels are advertised and scanned with the passive
+  dwell time (no probes): `channelNeedsPassive()` marks 52–64 and 100–144, and
+  `mv_cmd_802_11_scan_multi()` turns that into `PASSIVE_SCAN |
+  HIDDEN_SSID_REPORT`. Active scanning on DFS is not permitted, so only beacons
+  are collected there.
 * **Monitor mode, WPA3, 802.1X/EAP.** Not attempted.
 
 ## Conventions

@@ -41,6 +41,7 @@
 #define MV_CMD_RESULT_OK    0x0000
 
 /* Command ids we actually issue, all confirmed in mwifiex fw.h. */
+#define MV_CMD_MAC_MULTICAST_ADR    0x0010
 #define MV_CMD_GET_HW_SPEC          0x0003
 #define MV_CMD_802_11_SCAN          0x0006
 #define MV_CMD_802_11_ASSOCIATE     0x0012

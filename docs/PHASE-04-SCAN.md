@@ -29,6 +29,51 @@ The RSSI in the descriptor is **stored negated**: the firmware sends a positive
 magnitude and mwifiex negates it (`scan.c:1806`), so a byte of `0x30` is
 -48 dBm, not +48. `mv_bss_t.rssi` is signed dBm.
 
+## Scan request construction
+
+`mv_cmd_802_11_scan_multi()` (`src/core/mv_cmd.c`) builds one `802_11_SCAN`
+command for 1..14 channels, using `mv_scan_chan_t` entries:
+
+```c
+typedef struct mv_scan_chan {
+    uint8_t  channel;   /* IEEE channel number, 1..255          */
+    uint8_t  passive;   /* non-zero: passive dwell + PASSIVE bit */
+    uint16_t dwell_ms;  /* 0: mwifiex default for the mode       */
+} mv_scan_chan_t;
+```
+
+The limit of 14 matches mwifiex's `MWIFIEX_MAX_CHANNELS_PER_SPECIFIC_SCAN`
+(`scan.c:987-999`); the firmware's own user-scan limit is 50 channels
+(`MWIFIEX_USER_SCAN_CHAN_MAX`), but the driver never exceeds one batch of 14.
+`mv_cmd_802_11_scan()` remains as a thin wrapper that calls it with one active
+channel and no BSSID filter, so its bytes are unchanged.
+
+Wire layout: the 8-byte host header, the 7-byte fixed part (`bss_mode` +
+`bssid[6]`), a WILDCARDSSID TLV, then a CHANLIST TLV holding `count`
+`chan_scan_param_set` entries of 7 bytes each. Each entry gets
+`radio_type = 0` for channels ≤ 14 and `1` above, `DISABLE_CHAN_FILT`
+always, plus `PASSIVE_SCAN | HIDDEN_SSID_REPORT` when `passive` is set.
+A zero `dwell_ms` resolves to 40 ms active / 110 ms passive
+(`MV_CMD_SCAN_TIME_*`), and both `min_scan_time` and `max_scan_time` carry it.
+A non-zero `bssid` argument is copied into the fixed header as a
+specific-BSSID filter; no BSSID TLV is emitted.
+
+This is what lets the controller scan DFS channels: it marks 52–64 and 100–144
+passive instead of leaving them out of the sweep.
+
+## RSSI_INFO response
+
+`mv_cmd_802_11_rssi_info()` (0x00a4, action GET, `ndata = nbcn = 8`) is a
+40-byte command; the reply body is 30 packed bytes
+(`host_cmd_ds_802_11_rssi_info_rsp`, `fw.h:1145-1158`): action, `ndata`,
+`nbcn`, eight `le16` readings and a `le64` beacon TSF.
+`mv_rsp_rssi_info()` decodes it into `mv_rssi_info_t`, sign-extending the
+readings because mwifiex keeps them in `s16` fields (`main.h:558-562`).
+The kext's `getRSSI()` asks for a fresh measurement and prefers
+`bcn_rssi_last`, then `data_rssi_last`, then the averages, falling back to the
+cached value when the query fails — a failed query is not an error for a
+getter.
+
 ## Reference behaviours reproduced (and why)
 
 | Behaviour | Reference | Consequence |
@@ -81,5 +126,5 @@ It is labelled INFERRED in the header rather than presented as a Marvell rule.
   distinguishable because only the legacy descriptor carries an inline RSSI.
 * The `asr_ie_data` inline-versus-pointer difference on macOS < 12 (the kext
   layer pins `__IO80211_TARGET` to the target release).
-* Passive/active scan request construction (belongs with the command builders)
-  and the scan-timeout/`scanDone()` plumbing in the controller.
+* The scan-timeout/`scanDone()` plumbing in the controller. Request
+  construction itself is done; see the section above.

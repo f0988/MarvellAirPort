@@ -24,6 +24,22 @@ static void desc_recycle(mv_evt_ring_t *r, uint32_t index)
                     r->frames_paddr + (uint64_t)index * MV_EVT_BUF_SIZE);
 }
 
+/*
+ * Rejects the descriptor at the read pointer: recycle it, advance, publish
+ * the new pointer and report the frame as malformed.  Both frame-validation
+ * failures in mv_evt_ring_next() use this path; a failed pointer write is
+ * counted but not returned, because the frame itself was already invalid and
+ * the caller must not mistake it for a transport error.
+ */
+static int evt_discard(mv_evt_ring_t *r, uint32_t index)
+{
+    r->errors++;
+    desc_recycle(r, index);
+    r->rdptr = (uint16_t)mv_evt_ptr_advance(r->rdptr);
+    (void)mv_hw_write32(&r->hw, MV_REG_EVT_RDPTR, r->rdptr);
+    return MV_EBADMSG;
+}
+
 mv_status_t mv_evt_ring_init(mv_evt_ring_t *r, const mv_hw_t *hw, void *desc,
                              uint8_t *frames, uint64_t frames_paddr)
 {
@@ -111,23 +127,13 @@ int mv_evt_ring_next(mv_evt_ring_t *r, mv_evt_t *out)
     desc_len = mv_evt_desc_len(desc);
     frame = frame_at(r, index);
 
-    if (desc_len < MV_EVT_MIN_FRAME || desc_len > MV_EVT_BUF_SIZE) {
-        r->errors++;
-        desc_recycle(r, index);
-        r->rdptr = (uint16_t)mv_evt_ptr_advance(r->rdptr);
-        (void)mv_hw_write32(&r->hw, MV_REG_EVT_RDPTR, r->rdptr);
-        return MV_EBADMSG;
-    }
+    if (desc_len < MV_EVT_MIN_FRAME || desc_len > MV_EVT_BUF_SIZE)
+        return evt_discard(r, index);
 
     total = mv_intf_hdr_len(frame);
     if (mv_intf_hdr_type(frame) != MV_TYPE_EVENT ||
-        total < MV_EVT_MIN_FRAME || total > desc_len) {
-        r->errors++;
-        desc_recycle(r, index);
-        r->rdptr = (uint16_t)mv_evt_ptr_advance(r->rdptr);
-        (void)mv_hw_write32(&r->hw, MV_REG_EVT_RDPTR, r->rdptr);
-        return MV_EBADMSG;
-    }
+        total < MV_EVT_MIN_FRAME || total > desc_len)
+        return evt_discard(r, index);
 
     out->cause = mv_get_le32(frame + MV_EVT_HDR_LEN);
     out->id = out->cause & 0xffffu;

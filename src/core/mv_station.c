@@ -66,11 +66,21 @@ static void station_set_state(mv_station_t *st, mv_station_state_t next)
 }
 
 /*
- * Finds the first IE with `id` in a scan entry.  MV_ENOTSUP when absent,
- * MV_EBADMSG when the IE chain itself is truncated.
+ * Predicate run against the body of an element whose id already matched.
+ * Returning 0 skips the element and keeps walking.
  */
-static mv_status_t station_find_ie(const mv_bss_t *bss, uint8_t id,
-                                   const uint8_t **body, uint8_t *body_len)
+typedef int (*station_ie_match_fn)(const uint8_t *body, uint8_t len);
+
+/*
+ * Finds the first IE with `id` in a scan entry, optionally constrained by
+ * `match`.  MV_ENOTSUP when absent, MV_EBADMSG when the IE chain itself is
+ * truncated.  One walker serves both lookups below so the traversal rules
+ * (truncation is an error, an absent element is ENOTSUP) cannot drift apart.
+ */
+static mv_status_t station_find_ie_where(const mv_bss_t *bss, uint8_t id,
+                                         station_ie_match_fn match,
+                                         const uint8_t **body,
+                                         uint8_t *body_len)
 {
     size_t off = 0;
     uint8_t cur_id = 0;
@@ -83,39 +93,41 @@ static mv_status_t station_find_ie(const mv_bss_t *bss, uint8_t id,
 
         if (rc != MV_OK)
             return rc;
-        if (cur_id == id) {
-            *body = cur_body;
-            *body_len = cur_len;
-            return MV_OK;
-        }
+        if (cur_id != id)
+            continue;
+        if (match != NULL && !match(cur_body, cur_len))
+            continue;
+        *body = cur_body;
+        *body_len = cur_len;
+        return MV_OK;
     }
 }
 
+static mv_status_t station_find_ie(const mv_bss_t *bss, uint8_t id,
+                                   const uint8_t **body, uint8_t *body_len)
+{
+    return station_find_ie_where(bss, id, NULL, body, body_len);
+}
+
 /*
- * Looks for a WPA1 vendor element: id 221, OUI 00:50:F2, type 1.  A plain
+ * WPA1 vendor element: id 221, OUI 00:50:F2, type 1.  A plain
  * mv_ie_find(221, oui) cannot be used because WMM shares the OUI and only
  * the type byte distinguishes them (the reference checks the same four bytes
  * with has_vendor_hdr(), scan.c:186).
  */
+static int station_is_wpa1(const uint8_t *body, uint8_t len)
+{
+    return len >= 4u && body[0] == 0x00u && body[1] == 0x50u &&
+           body[2] == 0xf2u && body[3] == 0x01u;
+}
+
 static mv_status_t station_find_wpa1(const mv_bss_t *bss)
 {
-    size_t off = 0;
-    uint8_t cur_id = 0;
-    uint8_t cur_len = 0;
-    const uint8_t *cur_body = NULL;
+    const uint8_t *body = NULL;
+    uint8_t body_len = 0;
 
-    for (;;) {
-        mv_status_t rc = mv_ie_next(bss->ie, bss->ie_len, &off, &cur_id,
-                                    &cur_body, &cur_len);
-
-        if (rc != MV_OK)
-            return rc;
-        if (cur_id != MV_IE_VENDOR || cur_len < 4u)
-            continue;
-        if (cur_body[0] == 0x00u && cur_body[1] == 0x50u &&
-            cur_body[2] == 0xf2u && cur_body[3] == 0x01u)
-            return MV_OK;
-    }
+    return station_find_ie_where(bss, MV_IE_VENDOR, station_is_wpa1, &body,
+                                 &body_len);
 }
 
 static int station_suite_present(const uint32_t *suites, uint16_t count,
@@ -261,9 +273,19 @@ static mv_station_reason_t station_select(mv_station_t *st,
         uint8_t rates_len = 0;
         mv_station_reason_t why;
 
-        if (bss->ssid_len != st->ssid_len ||
-            mv_memcmp(bss->ssid, st->ssid, st->ssid_len) != 0)
+        /*
+         * A hidden AP reports an empty SSID.  It can only be matched when
+         * the caller pinned its BSSID: without that there is no way to tell
+         * it apart from any other hidden network.  The association then
+         * uses the requested SSID, which is what the AP expects.
+         */
+        if (bss->ssid_len == 0u) {
+            if (!st->bssid_pinned)
+                continue;
+        } else if (bss->ssid_len != st->ssid_len ||
+                   mv_memcmp(bss->ssid, st->ssid, st->ssid_len) != 0) {
             continue;
+        }
         ssid_matches++;
 
         if (st->bssid_pinned) {

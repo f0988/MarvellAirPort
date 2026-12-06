@@ -59,6 +59,9 @@
 #define MV_CMD_SCAN_CHAN_ENTRY_LEN    7u   /* chan_scan_param_set, fw.h:796 */
 #define MV_CMD_SCAN_2GHZ_MAX_CHANNEL  14u  /* 802.11b/g band edge           */
 #define MV_CMD_SCAN_MAX_SSID_LEN      32u  /* IEEE80211_MAX_SSID_LEN        */
+/* mwifiex splits a channel list into scan commands of at most this many
+ * entries (MWIFIEX_MAX_CHANNELS_PER_SPECIFIC_SCAN, scan.c:987-999). */
+#define MV_CMD_SCAN_MAX_CHANNELS      14u
 
 #define MV_CMD_SCAN_RADIO_2GHZ        0u   /* HostCmd_SCAN_RADIO_TYPE_BG    */
 #define MV_CMD_SCAN_RADIO_5GHZ        1u   /* HostCmd_SCAN_RADIO_TYPE_A     */
@@ -72,6 +75,19 @@
  * (main.h:105-107).  A directed scan on one channel uses the active value. */
 #define MV_CMD_SCAN_TIME_ACTIVE_MS    40u
 #define MV_CMD_SCAN_TIME_PASSIVE_MS   110u
+
+/*
+ * One entry of a multi-channel scan request.  channel is the IEEE channel
+ * number; passive selects the passive dwell and HIDDEN_SSID_REPORT;
+ * dwell_ms == 0 asks for the mwifiex default (40 ms active, 110 ms
+ * passive).  The band is inferred from the channel, exactly like the
+ * single-channel builder.
+ */
+typedef struct mv_scan_chan {
+    uint8_t  channel;
+    uint8_t  passive;
+    uint16_t dwell_ms;
+} mv_scan_chan_t;
 
 /* ---------------------------------------------------------------------
  * 802_11_KEY_MATERIAL v2 TLV constants
@@ -232,6 +248,33 @@ typedef struct mv_hw_spec {
     uint32_t region_code;    /* le16 region_code, payload +14           */
 } mv_hw_spec_t;
 
+/* ---------------------------------------------------------------------
+ * mv_rsp_rssi_info(): decoded 802_11_RSSI_INFO response.
+ *
+ * host_cmd_ds_802_11_rssi_info_rsp (fw.h:1145-1158) is 30 packed bytes:
+ * le16 action, ndata, nbcn, then eight signal/noise readings as le16 and a
+ * le64 beacon TSF.  mwifiex stores the readings in s16 fields
+ * (main.h:558-562), so a negative dBm value is sign-extended here too.
+ * The RSSI fields are data/beacon last and average; the NF fields are the
+ * corresponding noise floors.
+ * ------------------------------------------------------------------ */
+#define MV_RSSI_INFO_RSP_LEN 30u
+
+typedef struct mv_rssi_info {
+    uint16_t action;
+    uint16_t ndata;
+    uint16_t nbcn;
+    int16_t  data_rssi_last;
+    int16_t  data_nf_last;
+    int16_t  data_rssi_avg;
+    int16_t  data_nf_avg;
+    int16_t  bcn_rssi_last;
+    int16_t  bcn_nf_last;
+    int16_t  bcn_rssi_avg;
+    int16_t  bcn_nf_avg;
+    uint64_t tsf_bcn;
+} mv_rssi_info_t;
+
 /* ---- builders ---------------------------------------------------------
  *
  * All builders take the already-packed 16-bit sequence number
@@ -243,20 +286,62 @@ int mv_cmd_get_hw_spec(uint8_t *buf, size_t cap, uint16_t seq);
 int mv_cmd_mac_control(uint8_t *buf, size_t cap, uint16_t seq, uint32_t action);
 
 /*
+ * GET/SET the current MAC address (HostCmd_CMD_802_11_MAC_ADDRESS, 0x004d).
+ * The payload is action + the 6-byte address; for GET the firmware fills the
+ * address into the response.  get may pass NULL, set requires a non-NULL
+ * address.  Use mv_rsp_802_11_mac_address() to decode the reply.
+ */
+int mv_cmd_802_11_mac_address(uint8_t *buf, size_t cap, uint16_t seq,
+                              uint16_t action, const uint8_t *mac);
+
+/*
+ * Replace the firmware multicast filter list (HostCmd_CMD_MAC_MULTICAST_ADR,
+ * 0x0010).  count is 0..MV_CMD_MAC_MULTICAST_MAX; the list is count * 6
+ * bytes and may be NULL when count is 0.  The wire command is
+ * 8 + 4 + count * 6 bytes: action, count, then the addresses.
+ */
+#define MV_CMD_MAC_ADDRESS_LEN        16u  /* 8 header + action + mac[6]  */
+#define MV_CMD_MAC_MULTICAST_FIXED_LEN 12u /* 8 header + action + count   */
+#define MV_CMD_MAC_MULTICAST_MAX      32u  /* MWIFIEX_MAX_MULTICAST_LIST_SIZE */
+
+int mv_cmd_mac_multicast_adr(uint8_t *buf, size_t cap, uint16_t seq,
+                             uint16_t action, const uint8_t *list,
+                             uint16_t count);
+
+/*
  * One-channel scan of one SSID (directed if ssid_len != 0, wildcard
  * otherwise).  bss_mode is MV_BSS_MODE_INFRA / IBSS / ANY.  channel must
  * be 1..255; channels <= 14 are scanned on the 2.4 GHz radio, the rest on
  * the 5 GHz radio.
  *
- * The command is the fixed 7-byte scan header, one WILDCARDSSID TLV and a
- * one-entry CHANLIST TLV.  It deliberately omits the TLVs mwifiex adds
- * only for an extended-capable adapter (BSS_MODE, NUMPROBES, HT cap,
- * per-command rates): those depend on adapter state (fw_cap_info, band,
- * rate table) that this signature does not carry.
+ * This is a thin wrapper around mv_cmd_802_11_scan_multi() with one active
+ * channel and no BSSID filter, kept for callers that scan a single channel.
  */
 int mv_cmd_802_11_scan(uint8_t *buf, size_t cap, uint16_t seq,
                        const uint8_t *ssid, uint8_t ssid_len,
                        uint8_t bss_mode, uint8_t channel);
+
+/*
+ * Multi-channel scan: one WILDCARDSSID TLV plus a CHANLIST TLV holding
+ * count entries (1..MV_CMD_SCAN_MAX_CHANNELS, matching mwifiex's
+ * MWIFIEX_MAX_CHANNELS_PER_SPECIFIC_SCAN).  bssid is an optional 6-byte
+ * filter copied into the fixed scan header (NULL means "no filter", all
+ * zeros); mwifiex uses the same field for specific-BSSID scans.
+ *
+ * Each entry's passive flag sets PASSIVE_SCAN | HIDDEN_SSID_REPORT, while
+ * active entries only set DISABLE_CHAN_FILT.  A zero dwell_ms selects the
+ * mwifiex defaults (MV_CMD_SCAN_TIME_ACTIVE_MS / _PASSIVE_MS); min and max
+ * scan time are both written from it, as scan.c:1097-1100 does.
+ *
+ * The command sets the scan configuration TLVs that do not depend on
+ * adapter state.  It deliberately omits BSS_MODE, NUMPROBES, HT capability
+ * and per-command rates, which mwifiex adds only for an extended-capable
+ * adapter (fw_cap_info, band, rate table).
+ */
+int mv_cmd_802_11_scan_multi(uint8_t *buf, size_t cap, uint16_t seq,
+                             const uint8_t *ssid, uint8_t ssid_len,
+                             uint8_t bss_mode, const uint8_t *bssid,
+                             const mv_scan_chan_t *chans, size_t count);
 int mv_cmd_802_11_rssi_info(uint8_t *buf, size_t cap, uint16_t seq);
 
 /*
@@ -311,6 +396,20 @@ int mv_cmd_key_material_gtk(uint8_t *buf, size_t cap, uint16_t seq,
  * validates command id / RET bit / size) and then passes resp + 8 and
  * len - 8. */
 mv_status_t mv_rsp_get_hw_spec(const void *rsp, size_t len, mv_hw_spec_t *out);
+
+/*
+ * Decodes the 30-byte 802_11_RSSI_INFO response body.  Short frames return
+ * MV_EBADMSG; a longer frame is accepted (the fixed fields are at the start).
+ */
+mv_status_t mv_rsp_rssi_info(const void *rsp, size_t len, mv_rssi_info_t *out);
+
+/*
+ * Decodes the MAC address reply into a 6-byte address.  The firmware echoes
+ * the address for a GET; for a SET mwifiex still copies the echoed field
+ * (sta_cmdresp.c:481-493).  The body must hold action + address.
+ */
+mv_status_t mv_rsp_802_11_mac_address(const void *rsp, size_t len,
+                                      uint8_t mac[6]);
 
 /*
  * MV_ENOTSUP always: mwifiex_ret_mac_control() ignores the response body
