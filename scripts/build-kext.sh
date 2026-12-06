@@ -158,7 +158,9 @@ if [ ! -f "${FW_BLOB}" ] && [ -z "${FW_IMG}" ] && [ "${ALLOW_FW_STUB}" = 1 ]; th
     echo "         so the sources still compile and link.  The bundle cannot drive" >&2
     echo "         the 8897, and scripts/一键安装.command will refuse to install it." >&2
     cat > "${FW_BLOB}" <<'FWSTUB'
-/* Stub firmware image: this build had no firmware/*.bin.
+/* Stub firmware image: this build had no vendor firmware file.  (Do not spell
+ * the firmware path here with a slash-star pair: a block comment may not contain
+ * one, and -Wcomment is fatal under -Werror.)
  * The kext links the image as a strong symbol, so the symbol must exist (a weak
  * declaration is refused by kmutil: "Has weak references but does not test for
  * them").  A zero length keeps the link satisfied while making the driver stop
