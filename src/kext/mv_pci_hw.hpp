@@ -85,7 +85,7 @@ public:
      * `out` is zeroed on failure.
      */
     bool allocate(size_t size, mv_dma_block *out);
-    void release(mv_dma_block *block);
+    void releaseBlock(mv_dma_block *block);
 
     /* Number of live allocations; used by the start()/stop() leak check. */
     uint32_t allocationCount(void) const;

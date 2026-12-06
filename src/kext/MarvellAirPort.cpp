@@ -20,6 +20,7 @@
 #include "MarvellAirPort.hpp"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/network/IOOutputQueue.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPowerConnection.h>
 #include <stddef.h>
@@ -117,12 +118,12 @@ static const uint8_t *firmwareImage(size_t *length)
  * is worth a loud log; we still refuse only on a nonzero, unequal value,
  * because 0 appears in the wild for a few requests.
  */
-static bool versionOk(uint32_t version, const char *what)
+static bool versionOk(uint32_t versionValue, const char *what)
 {
-    if (version == (uint32_t)APPLE80211_VERSION) {
+    if (versionValue == (uint32_t)APPLE80211_VERSION) {
         return true;
     }
-    if (version == 0) {
+    if (versionValue == 0) {
         MV_LOGW("ioctl: %s has version 0 (expected %u); continuing on the "
                 "assumption that the layout is unchanged",
                 what, (unsigned)APPLE80211_VERSION);
@@ -130,7 +131,7 @@ static bool versionOk(uint32_t version, const char *what)
     }
     MV_LOGE("ioctl: %s has version %u but this build was compiled for %u; "
             "refusing to touch a struct that may have a different layout",
-            what, (unsigned)version, (unsigned)APPLE80211_VERSION);
+            what, (unsigned)versionValue, (unsigned)APPLE80211_VERSION);
     return false;
 }
 
@@ -734,16 +735,16 @@ void MarvellAirPort::freeDma(void)
     if (fHardware == NULL) {
         return;
     }
-    fHardware->release(&fEvtBuffers);
-    fHardware->release(&fRxBuffers);
-    fHardware->release(&fTxBuffers);
-    fHardware->release(&fEvtDescRing);
-    fHardware->release(&fRxDescRing);
-    fHardware->release(&fTxDescRing);
-    fHardware->release(&fSleepCookie);
-    fHardware->release(&fTxStaging);
-    fHardware->release(&fRspBuffer);
-    fHardware->release(&fCmdBuffer);
+    fHardware->releaseBlock(&fEvtBuffers);
+    fHardware->releaseBlock(&fRxBuffers);
+    fHardware->releaseBlock(&fTxBuffers);
+    fHardware->releaseBlock(&fEvtDescRing);
+    fHardware->releaseBlock(&fRxDescRing);
+    fHardware->releaseBlock(&fTxDescRing);
+    fHardware->releaseBlock(&fSleepCookie);
+    fHardware->releaseBlock(&fTxStaging);
+    fHardware->releaseBlock(&fRspBuffer);
+    fHardware->releaseBlock(&fCmdBuffer);
 
     fTransportUp = false;
     fDataPathEnabled = false;
@@ -1251,9 +1252,8 @@ mv_status_t MarvellAirPort::submitBuilt(const uint8_t *built, int builtLength,
      */
     mv_cmd_hdr_t header;
     memset(&header, 0, sizeof(header));
-    if (mv_cmd_hdr_read(built, &header) != MV_OK) {
-        return MV_EBADMSG;
-    }
+    /* mv_cmd_hdr_read() has no failure mode: builtLength was checked above. */
+    mv_cmd_hdr_read(built, &header);
 
     uint16_t bodyLength = (uint16_t)(builtLength - MV_CMD_HDR_LEN);
     return sendCommand(header.command, built + MV_CMD_HDR_LEN, bodyLength,
@@ -2910,41 +2910,41 @@ IOReturn MarvellAirPort::setRSNIe(void *data)
 
 IOReturn MarvellAirPort::getDriverVersion(void *data)
 {
-    apple80211_version_data *version = (apple80211_version_data *)data;
-    if (version == NULL) {
+    apple80211_version_data *versionData = (apple80211_version_data *)data;
+    if (versionData == NULL) {
         return kIOReturnBadArgument;
     }
-    if (!versionOk(version->version, "apple80211_version_data")) {
+    if (!versionOk(versionData->version, "apple80211_version_data")) {
         return kIOReturnUnsupported;
     }
 
     size_t length = strlen(MV_DRIVER_VERSION_STRING);
-    if (length >= sizeof(version->string)) {
-        length = sizeof(version->string) - 1;
+    if (length >= sizeof(versionData->string)) {
+        length = sizeof(versionData->string) - 1;
     }
-    memset(version->string, 0, sizeof(version->string));
-    memcpy(version->string, MV_DRIVER_VERSION_STRING, length);
-    version->string_len = (uint16_t)length;
+    memset(versionData->string, 0, sizeof(versionData->string));
+    memcpy(versionData->string, MV_DRIVER_VERSION_STRING, length);
+    versionData->string_len = (uint16_t)length;
     return kIOReturnSuccess;
 }
 
 IOReturn MarvellAirPort::getHardwareVersion(void *data)
 {
-    apple80211_version_data *version = (apple80211_version_data *)data;
-    if (version == NULL) {
+    apple80211_version_data *versionData = (apple80211_version_data *)data;
+    if (versionData == NULL) {
         return kIOReturnBadArgument;
     }
-    if (!versionOk(version->version, "apple80211_version_data")) {
+    if (!versionOk(versionData->version, "apple80211_version_data")) {
         return kIOReturnUnsupported;
     }
 
     size_t length = strlen(fHwVersion);
-    if (length >= sizeof(version->string)) {
-        length = sizeof(version->string) - 1;
+    if (length >= sizeof(versionData->string)) {
+        length = sizeof(versionData->string) - 1;
     }
-    memset(version->string, 0, sizeof(version->string));
-    memcpy(version->string, fHwVersion, length);
-    version->string_len = (uint16_t)length;
+    memset(versionData->string, 0, sizeof(versionData->string));
+    memcpy(versionData->string, fHwVersion, length);
+    versionData->string_len = (uint16_t)length;
     return kIOReturnSuccess;
 }
 
@@ -3000,7 +3000,7 @@ IOReturn MarvellAirPort::setCipherKey(void *data)
     }
 
     memcpy(fPassphrase, key->key, length);
-    fPassphraseLength = length;
+    fPassphraseLength = (uint8_t)length;
     MV_LOGI("key: passphrase recorded (%u characters); the PMK is derived by "
             "the station machine when it connects",
             (unsigned)length);
@@ -3030,7 +3030,7 @@ IOReturn MarvellAirPort::handleScanRequest(void *data)
     uint32_t count = 0;
     if (scan->num_channels > 0) {
         for (uint32_t i = 0; i < scan->num_channels; i++) {
-            uint8_t channel = scan->channels[i].channel;
+            uint8_t channel = (uint8_t)scan->channels[i].channel;
             if (channel != 0) {
                 channels[count++] = channel;
             }
@@ -3277,8 +3277,8 @@ void MarvellAirPort::fillScanResult(apple80211_scan_result *result,
      * value used for link quality, not for scan results.
      */
     result->asr_rssi = entry.rssi;
-    result->asr_beacon_int = entry.beacon_period;
-    result->asr_cap = entry.cap_info;
+    result->asr_beacon_int = (int16_t)entry.beacon_period;
+    result->asr_cap = (int16_t)entry.cap_info;
 
     result->asr_channel.version = APPLE80211_VERSION;
     result->asr_channel.channel = entry.channel;

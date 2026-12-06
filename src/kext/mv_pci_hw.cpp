@@ -73,7 +73,7 @@ void MVPCIHardware::free(void)
             MV_LOGE("pci: freeing leaked DMA block %u (%u bytes) at %#llx",
                     (unsigned)i, (unsigned)fAllocs[i].size,
                     (unsigned long long)fAllocs[i].phys);
-            release(&fAllocs[i]);
+            releaseBlock(&fAllocs[i]);
         }
     }
     OSObject::free();
@@ -272,7 +272,7 @@ bool MVPCIHardware::allocate(size_t size, mv_dma_block *out)
     return true;
 }
 
-void MVPCIHardware::release(mv_dma_block *block)
+void MVPCIHardware::releaseBlock(mv_dma_block *block)
 {
     if (block == NULL || block->desc == NULL) {
         return;
@@ -349,7 +349,7 @@ void MVPCIHardware::opDmaFree(void *ctx, size_t size, void *vaddr,
         return;
     }
     mv_dma_block block = self->fAllocs[slot];
-    self->release(&block);
+    self->releaseBlock(&block);
 }
 
 void MVPCIHardware::opDelayUs(void *ctx, uint32_t us)
