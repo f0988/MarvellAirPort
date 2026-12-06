@@ -274,9 +274,14 @@ bash scripts/build-kext.sh --keep-going
 - `--verbose`：打印每个 `clang` / `clang++` 命令；
 - `--allow-fw-stub`（或 `MV_ALLOW_FW_STUB=1`）：没有 `firmware/*.bin` 时也把链接
   走完，链进去的是零长度占位镜像。产物能加载、驱动不起来，只用于在没有厂商镜像的
-  机器上验证源码还能编译（CI 就是这么用的）。安装脚本会打印链接进去的固件字节数，
-  小于 1 KB 时给一条警告，但**不阻止安装**——判断固件真假的依据是 bundle 大小和
-  `nm -S` 的原始输出，而不是这一条启发式检查；想跳过全部预检可以加 `--force`。
+  机器上验证源码还能编译（CI 就是这么用的）。占位 blob 里会写一个固定标记串
+  `MV-FIRMWARE-STUB`（见 `scripts/build-kext.sh` 生成的 `mv_fw_blob.c`），安装脚本靠
+  `grep -a` 找这个标记判断固件真假，并打印 bundle 大小做交叉验证，但**不阻止安装**；
+  想跳过全部预检可以加 `--force`。
+
+  不要用 `nm -S` 的尺寸列判断固件大小：Mach-O 的符号表不带尺寸，`nm -S` 在 kext 上
+  对每个符号都报 0，所以真镜像（723540 字节）和占位 stub 读出来都是
+  `0000000000000000`。这条曾经误导过一轮排查。
 
 成功时最后会看到：
 
@@ -845,13 +850,21 @@ plist，恢复的仍是同一份 `MarvellAirPort.kext`。
 
 ### 7.6 加载后没有 Wi-Fi 接口
 
-按顺序查：
+按顺序查（第 0 步最容易漏，15.8.3 实测就卡在这里）：
 
+0. **这台机器上到底有没有这块卡**：`ioreg -l -w0 -c IOPCIDevice | grep -c -e '11ab,2b38'
+   -e '<ab110000>'`。结果是 0 就到此为止——kext 能装载、能进内核集合，但永远匹配不上，
+   `probe` 不会执行，驱动日志因此完全是空的。没有硬件时任何代码改动都不会有输出。
+   （注意：装 OpenCore 的普通 PC 是目标环境；在真正的 MacBook Pro 上这块 Marvell 卡
+   不存在，表现为“装载成功但什么都不发生”。）
 1. `kmutil showloaded | grep -i marvell` 是否真的加载；
 2. `ioreg -r -n MarvellAirPort -l` 是否出现；
 3. 驱动日志是否报 BAR 映射失败、work loop 为空、固件缺失；
 4. 如果日志说 `the linked firmware image is empty`，确认 `firmware/pcie8897_uapsta.bin`
    存在，重新跑一次 `scripts/build-kext.sh`（它会重新生成 blob），再装。
+
+`scripts/一键安装.command` 在“加载成功”之后会自动跑 `verify_started()`，把第 0、2、3 步和
+当前网络接口一次打出来，不需要手敲这些命令。
 
 ### 7.7 加载时 panic
 

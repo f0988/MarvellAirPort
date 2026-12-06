@@ -170,7 +170,7 @@ fi
 #      "Has weak references but does not test for them"
 # 两种都必然装不上，所以在改动系统之前就拦下来说清楚。
 require_linkable() {   # $1 = bundle 路径
-    local bin="$1/Contents/MacOS/${NAME}" weak syms fwsize fwlen binsize
+    local bin="$1/Contents/MacOS/${NAME}" weak syms binsize stub
     [ -f "${bin}" ] || return 0
     have nm || return 0
     if [ "${FORCE}" = 1 ]; then
@@ -178,7 +178,13 @@ require_linkable() {   # $1 = bundle 路径
         # “什么都不知道”。
         note "跳过 kext 形态预检（--force）"
         note "kext 二进制: $(stat -f%z "${bin}" 2>/dev/null || echo '?') 字节"
-        note "固件符号: $(nm -S "${bin}" 2>/dev/null | awk '$NF == "_mv_fw_8897_bin" { print $2; exit }' || true)"
+        # nm -S 在 Mach-O 上对每个符号都报 0 尺寸，旧版这里一直打印 0000000000000000。
+        # 占位固件的判据是 build-kext.sh 写进去的标记串。
+        if [ "$(LC_ALL=C grep -a -c "MV-FIRMWARE-STUB" "${bin}" 2>/dev/null || true)" -gt 0 ]; then
+            note "固件: 占位镜像（MV-FIRMWARE-STUB）"
+        else
+            note "固件: 已链入（无占位标记）"
+        fi
         return 0
     fi
     # 符号表先落盘再 grep：nm 输出很大，grep -q 一命中就退出会让 nm 吃到
@@ -186,18 +192,17 @@ require_linkable() {   # $1 = bundle 路径
     syms="$(mktemp -t mv-install-nm)"
     nm "${bin}" > "${syms}" 2>/dev/null || true
     nm -u -m "${bin}" > "${syms}.u" 2>/dev/null || true
-    nm -S "${bin}" > "${syms}.S" 2>/dev/null || true
     # 弱引用同样会被拒：Has weak references but does not test for them.
     weak="$(grep -i weak "${syms}.u" || true)"
     if [ -n "${weak}" ]; then
-        rm -f "${syms}" "${syms}.u" "${syms}.S"
+        rm -f "${syms}" "${syms}.u"
         warn "${1} 带未定义的弱符号，装上去 kmutil 会报 Has weak references…"
         printf '%s\n' "${weak}" | awk 'NR<=5 { print "      " $0 }'
         note "这通常说明固件 blob 没链进去：请重新构建（build-kext.sh 会生成它）。"
         return 1
     fi
     if ! grep -q ' _kmod_info$' "${syms}"; then
-        rm -f "${syms}" "${syms}.u" "${syms}.S"
+        rm -f "${syms}" "${syms}.u"
         warn "${1} 里没有 _kmod_info 符号，装上去 kmutil 也会拒绝它。"
         note "报错会是: kexts must have a _kmod_info symbol (KMErrorDomain Code=31)。"
         note "这个符号由 src/kext/kmod_info.c 提供，请在源码树里重新构建:"
@@ -205,29 +210,23 @@ require_linkable() {   # $1 = bundle 路径
         note "构建产物在 build/kext/${NAME}.kext；让安装脚本用它，或在源码目录里直接跑本脚本。"
         return 1
     fi
-    # 固件尺寸只报告，不拦截。这一列来自 nm -S 的输出，解析不到或读到 0 都
-    # 不足以证明镜像真的是空的（带真固件的 bundle 约 900 KB）；而拦错一次就是
-    # 把一次正当安装挡在门外，代价比漏报大。真要确认，用:
-    #   nm -S <bin> | awk '$NF == "_mv_fw_8897_bin"'
-    # 二进制体积先报出来：带真固件的 build 约 900 KB，占位 stub 只有一百多 KB，
-    # 这个数不依赖 nm 的格式，比解析符号尺寸可靠。
+    # 固件到底链没链进去，用占位标记串判断，不用 nm -S 的尺寸列：
+    # Mach-O 的 nlist 不带符号尺寸，nm -S 在 kext 上对每个符号都打印 0，
+    # 于是“0 字节”既可能是占位 stub，也可能是 723540 字节的真镜像——
+    # 这条信息毫无分辨力，之前还误导过一轮。占位 blob 由 build-kext.sh 写入
+    # 固定标记串（见 mv_fw_blob.c 里的 MV-FIRMWARE-STUB），带真固件的构建里没有它。
     binsize="$(stat -f%z "${bin}" 2>/dev/null || echo 0)"
     note "kext 二进制: ${binsize} 字节"
-    if [ "${binsize}" -gt 0 ] && [ "${binsize}" -lt 400000 ]; then
-        warn "二进制偏小（< 400 KB）：更像链接了占位固件的构建，真镜像的 build 约 900 KB。"
-    fi
-    fwsize="$(awk '$NF == "_mv_fw_8897_bin" { print $2; exit }' "${syms}.S" || true)"
-    rm -f "${syms}" "${syms}.u" "${syms}.S"
-    case "${fwsize}" in *[!0-9a-fA-F]*) fwsize="" ;; esac
-    if [ -n "${fwsize}" ]; then
-        fwlen=$((16#${fwsize}))
-        note "链接的固件符号尺寸: ${fwlen} 字节"
-        if [ "${fwlen}" -lt 1024 ]; then
-            warn "固件符号很小，可能是 --allow-fw-stub 的占位镜像：能加载，但 probe 会失败。"
-            note "如确认是厂商镜像，加 --force 装；否则在放好 firmware/*.bin 的源码树里重新构建。"
-        fi
+    # grep -c 读完整份输入，别用 -q（提前退出会让 stat/grep 吃 SIGPIPE）。
+    stub="$(LC_ALL=C grep -a -c "MV-FIRMWARE-STUB" "${bin}" 2>/dev/null || true)"
+    rm -f "${syms}" "${syms}.u"
+    if [ "${stub:-0}" -gt 0 ]; then
+        warn "固件是占位镜像（找到 MV-FIRMWARE-STUB 标记）：能装载，但 probe 必失败。"
+        note "要真固件：把 pcie8897_uapsta.bin 放进源码树 firmware/ 后重新构建。"
+    elif [ "${binsize}" -gt 0 ] && [ "${binsize}" -lt 600000 ]; then
+        warn "二进制只有 ${binsize} 字节，像是没把固件链进去（真镜像约 900 KB）。"
     else
-        warn "读不到固件符号尺寸（nm -S 的格式可能不同），继续安装。"
+        note "固件已链进二进制（无占位标记）"
     fi
     return 0
 }
@@ -395,7 +394,21 @@ if [ -n "${WIFI_PROVIDER}" ]; then
     PROVIDER_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${WIFI_PROVIDER}/Contents/Info.plist" 2>/dev/null || true)"
     note "IO80211Interface 定义在: ${WIFI_PROVIDER} (id=${PROVIDER_ID})"
 else
-    warn "没有 kext 导出 IO80211Interface 的元类符号；15.x 上它可能已被 Skywalk 版接口取代。"
+    # 我们已不再继承 IO80211Interface（§7.5.4），所以“本机没有 kext 导出它的元类
+    # 符号”是正常状态：15.x 里家族的可执行文件在启动内核集合中，根本不在
+    # /System/Library/Extensions 下，nm 自然找不到。只有二进制里仍存在这个**未定义**
+    # 符号时才是问题。
+    metabin="${KEXT}/Contents/MacOS/${NAME}"
+    metaref=0
+    if [ -f "${metabin}" ] && have nm; then
+        metaref="$(nm -u -m "${metabin}" 2>/dev/null | grep -c "IO80211Interface10gMetaClassE" || true)"
+    fi
+    if [ "${metaref:-0}" -gt 0 ]; then
+        warn "二进制仍引用 IO80211Interface 的元类符号，而本机没有 kext 导出它——装载会报 Cannot find symbol for metaclass。"
+        note "见 docs §7.5.4：不要子类化它，用家族自己创建的接口对象。"
+    else
+        note "二进制不再引用 IO80211Interface 元类符号，无需别人提供（14.x/15.x 上家族二进制在启动内核集合里）"
+    fi
 fi
 
 WIFI_IDS=""
@@ -415,9 +428,19 @@ set_wifi_dep() {   # $1=id $2=ver，先删掉其它 IO80211 家族的键再加�
 # 更不代表 start() 成功了。最省事的两个判据：IORegistry 里有没有服务实例，以及
 # 最近几分钟内核日志里它在说什么。用户不必再自己敲 ioreg/log。
 verify_started() {
-    local io_class out
+    local io_class out pci_hit
     io_class="${NAME}"      # bundle 名与本类的 IOClass 一致；若哪天改名，这里只是少打一行
     if have ioreg; then
+        # 先回答更根本的问题：这台机器上到底有没有 11ab:2b38。没有卡的时候
+        # kext 照样能装、能进内核集合，但永远匹配不上，probe 不跑，日志因此是空的。
+        pci_hit="$(ioreg -l -w0 -c IOPCIDevice 2>/dev/null | grep -c -e '11ab,2b38' -e '<ab110000>' || true)"
+        if [ "${pci_hit:-0}" -gt 0 ]; then
+            note "PCI: 本机存在 11ab:2b38"
+        else
+            warn "IORegistry 里找不到 PCI 设备 11ab:2b38（88W8897）。"
+            note "没有这块卡时 kext 能装载但永远匹配不上，probe 不会执行，驱动日志自然是空的。"
+            note "这不是装载失败，是这台机器上没有目标硬件。"
+        fi
         out="$(ioreg -rc "${io_class}" -d 2 2>/dev/null || true)"
         # grep -c 而不是 -q：-q 一命中就退出，让 printf 吃 SIGPIPE，pipefail 下判断会反过来。
         if [ -n "${out}" ] && [ "$(printf '%s\n' "${out}" | grep -c "${io_class}" || true)" -gt 0 ]; then
@@ -427,18 +450,20 @@ verify_started() {
         else
             warn "kext 已收进内核集合，但 IORegistry 里没有 ${io_class} 实例。"
             note "通常意味着没匹配到 PCI 设备，或 probe()/start() 返回了失败。"
-            note "若链接的是占位固件（0 字节），probe 会在这里失败——这是预期行为，不是装载问题。"
+            note "若链接的是占位固件，probe 会在这里失败——这是预期行为，不是装载问题。"
         fi
-    fi
-    if have log; then
-        note "最近 3 分钟与 ${NAME} 有关的内核日志（末尾 40 行）:"
-        log show --last 3m --style compact \
-            --predicate "senderImagePath CONTAINS \"${NAME}\" OR eventMessage CONTAINS \"${NAME}\"" \
-            2>/dev/null | tail -n 40 | sed 's/^/   /' || true
     fi
     if have ifconfig; then
         note "当前网络接口:"
         ifconfig -a 2>/dev/null | grep -E '^[a-z0-9]+:' | sed 's/^/   /' || true
+    fi
+    # log show 在这台机器上要十几秒（全量扫描系统日志）。放在最后，前面有用的
+    # 信息已经打完，按 ^C 也不会白跑。
+    if have log; then
+        note "最近 3 分钟与 ${NAME} 有关的内核日志（末尾 40 行，可能要十几秒，可 ^C 跳过）:"
+        log show --last 3m --style compact \
+            --predicate "senderImagePath CONTAINS \"${NAME}\" OR eventMessage CONTAINS \"${NAME}\"" \
+            2>/dev/null | tail -n 40 | sed 's/^/   /' || true
     fi
 }
 
