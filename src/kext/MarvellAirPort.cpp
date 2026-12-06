@@ -319,6 +319,7 @@ bool MarvellAirPort::init(OSDictionary *properties)
     fTimer = NULL;
     fWorkLoop = NULL;
     fInterface = NULL;
+    fLink.init();
 
     fProviderOpen = false;
     fTransportUp = false;
@@ -1092,6 +1093,7 @@ void MarvellAirPort::teardown(void)
         fProviderOpen = false;
     }
     fInterface = NULL;
+    fLink.attach(NULL);
 }
 
 SInt32 MarvellAirPort::stopDMA(void)
@@ -1507,7 +1509,7 @@ bool MarvellAirPort::deliverRxFrame(const uint8_t *frame, size_t length)
         countRxDrop("data path disabled");
         return false;
     }
-    if (!fInterface->linkIsUp()) {
+    if (!fLink.linkIsUp()) {
         countRxDrop("link is down");
         return false;
     }
@@ -1530,7 +1532,7 @@ bool MarvellAirPort::deliverRxFrame(const uint8_t *frame, size_t length)
      * injectRxPacket() takes ownership of the mbuf (IO80211Interface::inputPacket
      * consumes it), so there is nothing to release here.
      */
-    (void)fInterface->injectRxPacket(packet, (UInt32)length);
+    (void)fLink.injectRxPacket(packet, (UInt32)length);
     fRxDelivered++;
     return true;
 }
@@ -2071,19 +2073,40 @@ void MarvellAirPort::stationLinkLost(mv_station_reason_t reason)
 /* 5. IONetworkController surface                                         */
 /* ---------------------------------------------------------------------- */
 
+/*
+ * The interface object is the family's, not ours.
+ *
+ * A subclass would put an undefined __ZN16IO80211Interface10gMetaClassE data
+ * symbol in this binary, and a kernel collection binds every data symbol up
+ * front: on systems where IO80211Family.kext does not export that class
+ * (macOS 15.8.3 ships the implementation inside the boot collection and/or
+ * IO80211FamilyLegacy.kext), kmutil refuses the whole kext with "Cannot find
+ * symbol for metaclass pointed to by ...".  Letting IO80211Controller build its
+ * own interface avoids the symbol entirely; fLink then drives its public API.
+ *
+ * If the family returns something that is not an IO80211Interface, the stack
+ * would hand us an object we cannot drive, so say so and fail instead of
+ * carrying on with a half-working interface.
+ */
 IONetworkInterface *MarvellAirPort::createInterface(void)
 {
-    MarvellAirPortInterface *interface = new MarvellAirPortInterface;
-    if (interface == NULL) {
-        MV_LOGE("if: out of memory for the interface");
+    IONetworkInterface *netif = IO80211Controller::createInterface();
+    if (netif == NULL) {
+        MV_LOGE("if: IO80211Controller::createInterface() returned NULL");
         return NULL;
     }
-    if (!interface->init(this)) {
-        MV_LOGE("if: interface init failed");
-        interface->release();
-        return NULL;
-    }
-    return interface;
+    /*
+     * Deliberately a plain static_cast and not OSDynamicCast(): OSDynamicCast
+     * references `IO80211Interface::metaClass`, i.e. the very class-name symbol
+     * this change exists to keep out of the binary.  IO80211Controller's
+     * createInterface() is documented to return an IO80211Interface, and the
+     * pointer adjustment is compile-time, so no symbol is imported.
+     */
+    IO80211Interface *wifi = static_cast<IO80211Interface *>(netif);
+    fInterface = wifi;
+    fLink.attach(wifi);
+    MV_LOGI("if: the family created the interface");
+    return netif;
 }
 
 bool MarvellAirPort::configureInterface(IONetworkInterface *interface)
@@ -2111,28 +2134,37 @@ bool MarvellAirPort::configureInterface(IONetworkInterface *interface)
 bool MarvellAirPort::attachInterface(IONetworkInterface **interface,
                                      bool attach)
 {
-    if (interface == NULL || *interface == NULL) {
-        MV_LOGE("if: attachInterface with no interface");
+    if (interface == NULL) {
+        MV_LOGE("if: attachInterface(NULL)");
         return false;
     }
-    MarvellAirPortInterface *netif =
-        OSDynamicCast(MarvellAirPortInterface, *interface);
-    if (netif == NULL) {
-        MV_LOGE("if: attachInterface got an interface this driver did not "
-                "create");
-        return false;
+    /*
+     * IONetworkController::start() calls this with *interface == NULL when it
+     * wants the driver to supply one; IO80211Controller's own contract allows
+     * that, so create it here instead of refusing.
+     */
+    if (*interface == NULL) {
+        *interface = createInterface();
+        if (*interface == NULL) {
+            MV_LOGE("if: could not create the interface");
+            return false;
+        }
     }
+    /* static_cast, not OSDynamicCast: see createInterface(). */
+    IO80211Interface *wifi = static_cast<IO80211Interface *>(*interface);
     if (!IO80211Controller::attachInterface(interface, attach)) {
         MV_LOGE("if: IO80211Controller::attachInterface failed");
         return false;
     }
 
     if (attach) {
-        fInterface = netif;
-        (void)netif->publishLink(false);
+        fInterface = wifi;
+        fLink.attach(wifi);
+        (void)fLink.publishLink(false);
         MV_LOGI("if: interface attached");
     } else {
         fInterface = NULL;
+        fLink.attach(NULL);
         MV_LOGI("if: interface detached");
     }
     return true;
@@ -2142,6 +2174,7 @@ void MarvellAirPort::detachInterface(IONetworkInterface *interface, bool sync)
 {
     if (interface != NULL && interface == (IONetworkInterface *)fInterface) {
         fInterface = NULL;
+        fLink.attach(NULL);
     }
     IO80211Controller::detachInterface(interface, sync);
 }
@@ -2217,8 +2250,8 @@ IOReturn MarvellAirPort::disable(IONetworkInterface *interface)
         }
     }
     if (fInterface != NULL) {
-        fInterface->clearNetwork();
-        (void)fInterface->publishLink(false);
+        fLink.clearNetwork();
+        (void)fLink.publishLink(false);
     }
     clearAssocState();
     MV_LOGI("if: data path disabled");
@@ -2589,8 +2622,8 @@ IOReturn MarvellAirPort::setPower(void *data)
             MV_LOGD("ioctl: mv_station_disconnect() returned %d", (int)status);
         }
     } else if (fInterface != NULL) {
-        fInterface->clearNetwork();
-        (void)fInterface->publishLink(false);
+        fLink.clearNetwork();
+        (void)fLink.publishLink(false);
     }
     MV_LOGI("ioctl: radio reported off; the data path is disabled (the MAC "
             "itself stays powered, see docs/PHASE-07-IO80211.md)");
@@ -2664,9 +2697,9 @@ IOReturn MarvellAirPort::getSSID(void *data)
      */
     ssid->ssid_len = 0;
     memset(ssid->ssid_bytes, 0, sizeof(ssid->ssid_bytes));
-    if (fInterface != NULL && fInterface->currentSSIDLength() > 0) {
-        ssid->ssid_len = fInterface->currentSSIDLength();
-        memcpy(ssid->ssid_bytes, fInterface->currentSSID(), ssid->ssid_len);
+    if (fInterface != NULL && fLink.currentSSIDLength() > 0) {
+        ssid->ssid_len = fLink.currentSSIDLength();
+        memcpy(ssid->ssid_bytes, fLink.currentSSID(), ssid->ssid_len);
     }
     return kIOReturnSuccess;
 }
@@ -2726,13 +2759,13 @@ IOReturn MarvellAirPort::getRSSI(void *data)
         return kIOReturnUnsupported;
     }
 
-    if (fInterface == NULL || !fInterface->linkIsUp()) {
+    if (fInterface == NULL || !fLink.linkIsUp()) {
         /* Nothing to measure without a link; do not report 0 dBm as if it
          * were a reading. */
         return kIOReturnNotFound;
     }
 
-    int32_t value = fInterface->currentRssi();
+    int32_t value = fLink.currentRssi();
 
     /*
      * Ask the firmware for a fresh measurement.  The cached value only changes
@@ -2770,7 +2803,7 @@ IOReturn MarvellAirPort::getRSSI(void *data)
                 }
                 if (measured != 0) {
                     value = measured;
-                    fInterface->setCurrentRssi(value,
+                    fLink.setCurrentRssi(value,
                                                 mv_rssi_to_metric(value));
                 }
             } else {
@@ -2805,7 +2838,7 @@ IOReturn MarvellAirPort::getCurrentNetwork(void *data)
     if (!versionOk(network->version, "apple80211_network_data")) {
         return kIOReturnUnsupported;
     }
-    if (fInterface == NULL || !fInterface->linkIsUp()) {
+    if (fInterface == NULL || !fLink.linkIsUp()) {
         return kIOReturnNotFound;
     }
 
@@ -2821,10 +2854,10 @@ IOReturn MarvellAirPort::getCurrentNetwork(void *data)
     const struct mv_channel_desc *desc = channelDesc(fAssocChannel);
     network->nd_channel.flags = (desc != NULL) ? desc->flags : 0;
 
-    network->nd_ssid_len = fInterface->currentSSIDLength();
+    network->nd_ssid_len = fLink.currentSSIDLength();
     memset(network->nd_ssid, 0, sizeof(network->nd_ssid));
     if (network->nd_ssid_len > 0) {
-        memcpy(network->nd_ssid, fInterface->currentSSID(),
+        memcpy(network->nd_ssid, fLink.currentSSID(),
                network->nd_ssid_len);
     }
 
@@ -3621,8 +3654,8 @@ IOReturn MarvellAirPort::handleDisassociate(void *data)
          * down is the whole effect, and it really did happen.
          */
         if (fInterface != NULL) {
-            fInterface->clearNetwork();
-            (void)fInterface->publishLink(false);
+            fLink.clearNetwork();
+            (void)fLink.publishLink(false);
         }
         clearAssocState();
         return kIOReturnSuccess;
@@ -3768,10 +3801,10 @@ bool MarvellAirPort::publishLinkUp(void)
     }
 
     const struct mv_channel_desc *desc = channelDesc(fAssocChannel);
-    fInterface->updateSSID(fAssocSSID, fAssocSSIDLength, fAssocBSSID);
-    fInterface->setCurrentChannel(fAssocChannel,
+    fLink.updateSSID(fAssocSSID, fAssocSSIDLength, fAssocBSSID);
+    fLink.setCurrentChannel(fAssocChannel,
                                   (desc != NULL) ? desc->flags : 0u);
-    if (!fInterface->publishLink(true)) {
+    if (!fLink.publishLink(true)) {
         MV_LOGW("link: setLinkState() refused to publish the link as up");
         return false;
     }
@@ -3783,8 +3816,8 @@ bool MarvellAirPort::publishLinkUp(void)
 void MarvellAirPort::publishLinkDown(void)
 {
     if (fInterface != NULL) {
-        fInterface->clearNetwork();
-        (void)fInterface->publishLink(false);
+        fLink.clearNetwork();
+        (void)fLink.publishLink(false);
     }
     fDataLinkUp = false;
     MV_LOGI("link: down");

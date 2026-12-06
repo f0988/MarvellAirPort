@@ -20,7 +20,7 @@ honest breakdown, section [Build](#build) is what a Mac has to run.
 | File | Role |
 | --- | --- |
 | `MarvellAirPort.hpp/.cpp` | `IO80211Controller` subclass: IOService lifecycle, PCI bring-up, firmware download, ring publication, the six-step MLAN bring-up, interrupt dispatch, the `apple80211` ioctl surface, scan, association, the 4-way handshake |
-| `MarvellAirPortInterface.hpp/.cpp` | `IO80211Interface` subclass: RX injection, link state, SSID/BSSID/channel/RSSI publication |
+| `MarvellAirPortLink.hpp/.cpp` | owns no IOKit class: borrows the interface the 802.11 family creates (`IO80211Controller::createInterface()`), mirrors SSID/BSSID/channel/RSSI/rates, injects RX, publishes link state |
 | `mv_pci_hw.hpp/.cpp` | `mv_hw_ops_t` over the mapped BAR2 plus 32-bit physically-contiguous DMA buffers (`IOBufferMemoryDescriptor`) |
 | `Info.plist` | personality: `IOPCIDevice` provider, `0x2b3811ab`, `IONetworkRootType airport` |
 | `README.md` | this file |
@@ -82,7 +82,7 @@ Nothing "continues anyway".
   frame; otherwise `kIOReturnOutputDropped`. The mbuf is never freed here
   (`requiresExplicitMBufRelease()` is `false`, so the stack owns it).
 * **RX.** `HOST_INTR_UPLD_RDY` → `drainRx()` → `mv_rx_next()` →
-  `MarvellAirPortInterface::inputPacket()` (via `injectRxPacket()`), then
+  `IO80211Interface::inputPacket()` (via `MarvellAirPortLink::injectRxPacket()`), then
   `mv_rx_ring_release()`. Frames are dropped — counted, first one logged — when
   the interface is gone, the data path is disabled, or the link is not up.
 * **TX completion.** `HOST_INTR_DNLD_DONE` → `mv_tx_ring_complete()`.
@@ -277,7 +277,7 @@ marked `/* PRIVATE: ... */`.
 | `IO80211Controller::useAppleRSNSupplicant` | supplicant | `:192` |
 | `IO80211Controller::dataLinkLayerAttachComplete` | link up | `:194` |
 | `IO80211Controller::requiresExplicitMBufRelease` | mbuf ownership | `:199` |
-| `IO80211Interface` + `inputPacket/setLinkState/update*Property/setLinkQualityMetric/updateLinkStatus/updateLinkSpeed/startOutputQueues/stopOutputQueues` | `MarvellAirPortInterface.cpp` | `include/Airport/IO80211Interface.h` |
+| `IO80211Interface` + `inputPacket/setLinkState/update*Property/setLinkQualityMetric/updateLinkStatus/updateLinkSpeed` | `MarvellAirPortLink.cpp` | `include/Airport/IO80211Interface.h` |
 | `IO80211WorkLoop::workLoop()` | `createWorkLoop()` | `include/Airport/IO80211WorkLoop.h` |
 | `IO80211LinkState` (`kIO80211NetworkLinkUp/Down`) | link state | `apple80211_var.h:598` |
 | `apple80211req`, `SIOCGA80211`, `SIOCSA80211`, `APPLE80211_IOC_*` | ioctl | `apple80211_ioctl.h` |
@@ -427,8 +427,8 @@ resolve library" and the fix is the identifier, not the code.
   (36 station tests included). The core gained `mv_cmd_802_11_scan_multi()` and
   `mv_rsp_rssi_info()` for the batch scan and fresh-RSSI paths in this layer.
 * Every method defined in `MarvellAirPort.cpp` is declared in `MarvellAirPort.hpp`
-  with a matching signature, and every `fInterface->…()` call resolves to a
-  declaration in `MarvellAirPortInterface.hpp` (checked by name, mechanically).
+  with a matching signature, and every `fLink.…()` call resolves to a
+  declaration in `MarvellAirPortLink.hpp` (checked by name, mechanically).
 * No named parameter is left unused in a kext method: `scripts/build-kext.sh`
   compiles with `-Wall -Wextra -Werror` and **no** `-Wno-unused-parameter`, so
   every ignored parameter carries an explicit `(void)` cast. Every private member

@@ -37,7 +37,7 @@
 
 #include <Airport/IO80211Controller.h>
 
-#include "MarvellAirPortInterface.hpp"
+#include "MarvellAirPortLink.hpp"
 #include "mv_pci_hw.hpp"
 
 extern "C" {
@@ -342,7 +342,14 @@ private:
     IOInterruptEventSource *fInterrupt; /* owned, added to fWorkLoop */
     IOTimerEventSource *fTimer;         /* owned, added to fWorkLoop */
     IO80211WorkLoop *fWorkLoop;         /* borrowed singleton, never released */
-    MarvellAirPortInterface *fInterface; /* borrowed, cleared in detach */
+    /*
+     * The interface object belongs to the 802.11 family: it is created by
+     * IO80211Controller::createInterface() and only borrowed here, so that we
+     * never import a metaclass symbol for a class the running kernel may not
+     * export.  fLink mirrors the current network and drives the link state.
+     */
+    IO80211Interface *fInterface; /* borrowed, cleared in detach */
+    MarvellAirPortLink fLink;
 
     bool fProviderOpen;
     bool fTransportUp;      /* mv_dev_init() succeeded */

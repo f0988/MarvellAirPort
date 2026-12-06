@@ -700,33 +700,41 @@ because: Cannot find symbol for metaclass pointed to by
 ```
 
 到这步说明**依赖已经全部解析通过**（kpi、IONetworkingFamily、IOPCIFamily、IO80211Family
-的版本都对上了），`_kmod_info` 和弱引用两关也过了。拒绝的原因是：本 kext 的
-`MarvellAirPortInterface : public IO80211Interface` 在二进制里留下一个“父类元类”指针，
-装载时必须在**本次内核集合**里找到 `IO80211Interface::gMetaClass` 的数据符号，而当前
-加载的 IO80211 家族没有提供它。
+的版本都对上了），`_kmod_info` 和弱引用两关也过了，拒绝发生在**符号绑定**这一步。
 
-注意报错只点名 `IO80211Interface`，不点名 `IO80211Controller`——说明家族本体是在的，
-缺的是这个类名本身。15.x 上 IO80211Family 被拆/迁移过：真正的二进制常常不在
-`/System/Library/Extensions/IO80211Family.kext/Contents/MacOS/`，而是放在启动内核集合里，
-或者只存在于 `IO80211FamilyLegacy.kext` 这样的另一个 bundle（含 `Contents/PlugIns`）。
+原因：早先的代码写了一个 `MarvellAirPortInterface : public IO80211Interface`，继承会在
+二进制里留下一个指向父类元类的**数据符号**（`__ZN16IO80211Interface10gMetaClassE`），
+而内核集合在装载时要把数据符号一次绑定完，找不到就整份拒绝。报错只点名
+`IO80211Interface`、不点名 `IO80211Controller`——说明家族本体是在的（否则
+`OSDefineMetaClassAndStructors(MarvellAirPort, IO80211Controller)` 那一半会先炸），
+缺的只是“这个类名”。
 
-`scripts/一键安装.command` 与 `scripts/relax-and-install.sh` 会自己找：
+现在的代码**不再继承** `IO80211Interface`：
 
-- 扫描上述目录（含 PlugIns）下所有 `IO80211*.kext`；
-- 用 `nm -gU` 找出哪个 bundle 的二进制导出了 `IO80211Interface10gMetaClassE`；
-- 先把它单独装载进集合，再把它的真实 `CFBundleIdentifier`/`CFBundleVersion` 写成依赖。
+- `MarvellAirPort::createInterface()` 直接调用 `IO80211Controller::createInterface()`，
+  用家族自己创建的那个接口对象，只调它的公开方法（虚调用走对象自身的 vtable，不需要
+  导入任何 `gMetaClass` 数据符号）；
+- `src/kext/MarvellAirPortLink.{hpp,cpp}` 只持有这个接口的借用指针，镜像
+  SSID/BSSID/channel/RSSI/rates，并负责 `injectRxPacket()` 与 `publishLink()`；
+- 二进制里因此只剩 `IO80211Controller` 的符号（这个在所有 15.x 上都能解析）。
 
-日志里的判断依据：
+代价：接口对象的类由家族决定，我们不再能 override `inputPacket()` 之类的虚函数。
+当前设计不需要 override——RX 是从 `fLink.injectRxPacket()` 调 `inputPacket()` 注入的。
+
+安装脚本仍然会打印它找到的依赖提供者，那是用来确认“家族本体到底从哪个 bundle 来”：
 
 ```
-IO80211Interface 定义在: /System/Library/Extensions/.../IO80211FamilyLegacy.kext (id=com.apple.iokit.IO80211FamilyLegacy)
+本机的 IO80211 候选: com.apple.iokit.IO80211Family=... com.apple.iokit.IO80211FamilyLegacy=...
 依赖 com.apple.iokit.IO80211FamilyLegacy (<版本>)
 ```
 
-如果打出的是 `没有 kext 导出 IO80211Interface 的元类符号`，说明这台机器的 IO80211
-已经把接口层换成了 Skywalk 版（`IO80211InfraProtocol`，itlwm 的 AirportItlwm
-就是这么做的），继承 `IO80211Interface` 的写法在该系统上永远装不上，需要把
-`src/kext/MarvellAirPortInterface.*` 改成基于 `IO80211InfraProtocol` 的实现。
+### 7.5.5 装载成功但 `createInterface()` 返回 NULL
+
+`IO80211Controller::createInterface()` 是框架方法，理论上由家族实现；如果它返回
+`NULL`，日志里会有 `if: IO80211Controller::createInterface() returned NULL`，此时 kext
+能装载、但没有 Wi-Fi 接口。这说明该系统把接口创建的责任完全交给了驱动子类——那时才
+需要改走 Skywalk 路线（`IO80211InfraProtocol`，itlwm 的 `AirportItlwmSkywalkInterface`
+就是这么写的），而不是继承 `IO80211Interface`。
 
 ### 7.6 加载后没有 Wi-Fi 接口
 

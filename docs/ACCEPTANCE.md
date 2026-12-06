@@ -11,7 +11,7 @@ loaded on the target machine.
 | # | Criterion | Code that would do it | Status | Evidence that would settle it |
 |---|---|---|---|---|
 | 1 | Driver loads | `src/kext/`, `Info.plist`, `scripts/build-kext.sh` | **not verified** — never compiled, let alone loaded | `kmutil showloaded \| grep -i marvell`, and `ioreg -p IOService -n MarvellAirPort` |
-| 2 | macOS recognises a native Wi-Fi controller | `MarvellAirPort : IO80211Controller`, `MarvellAirPortInterface : IO80211Interface` | **not verified** | `ioreg -l -p IO80211Controller` lists the object; `networksetup -listallhardwareports` shows a Wi-Fi port |
+| 2 | macOS recognises a native Wi-Fi controller | `MarvellAirPort : IO80211Controller`; the interface object comes from `IO80211Controller::createInterface()` (no `IO80211Interface` subclass since the 15.x metaclass-symbol fix) | **not verified** | `ioreg -l -p IO80211Controller` lists the object; `networksetup -listallhardwareports` shows a Wi-Fi port |
 | 3 | System Settings shows Wi-Fi | publication order in `docs/PHASE-07-IO80211.md` §3 | **not verified** | Wi-Fi pane appears with a working toggle, plus `log stream --predicate 'subsystem == "com.apple.wifi"'` showing the interface attached |
 | 4 | Scans real networks | `mv_cmd_802_11_scan`, `mv_scan_parse_response`, `setSCAN_REQ`/`getSCAN_RESULT` | **not verified** | `airport -s` (or `wdutil scan`) lists SSIDs that a phone also sees, with plausible BSSIDs and RSSI |
 | 5 | Connects to a WPA2 network | `mv_station_*`, `mv_wpa_*`, key-material builders | **not verified** | log sequence `scan → associate → wpa message 1 → install_ptk → install_gtk → link up` |
