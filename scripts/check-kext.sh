@@ -94,6 +94,18 @@ if grep -qi 'weak' "${TMP}.undef"; then
 fi
 echo "   none"
 
+echo "== IO80211Interface symbols"
+# The kext used to declare MarvellAirPortInterface : public IO80211Interface.
+# Inheriting from that class leaves the parent's metaclass data symbol undefined
+# and on 15.8.3 no kext in the collection defines it (Code=31, docs 7.5.4).  The
+# sources now drive the interface object the family creates instead, so nothing
+# here may reference the class's own symbols any more.
+if grep -q 'IO80211Interface10gMetaClassE' "${TMP}.undef"; then
+    grep 'IO80211Interface' "${TMP}.undef" >&2
+    fail "bundle references IO80211Interface's metaclass; kmutil would reject it (docs 7.5.4)"
+fi
+echo "   none"
+
 echo "== firmware image"
 # The image is a strong symbol, so the linker records its size in the symbol
 # table.  A build without the vendor blob (CI, via --allow-fw-stub) links a
