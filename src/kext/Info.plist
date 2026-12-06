@@ -62,7 +62,7 @@
     -->
     <key>OSBundleLibraries</key>
     <dict>
-        <!-- PRIVATE: IO80211Controller, IO80211Interface, IO80211WorkLoop -->
+        <!-- PRIVATE: IO80211Controller, IO80211Interface -->
         <key>com.apple.iokit.IO80211FamilyLegacy</key>
         <string>1.0</string>
         <!-- PRIVATE: IOEthernetController, IONetworkInterface, mbuf plumbing -->

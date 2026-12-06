@@ -762,7 +762,41 @@ subclass '__ZTV14MarvellAirPort' with 457 entries"
 虚函数顺序与我们手上这份头文件一致；补自己的槽位不需要知道 Apple 的顺序。
 
 如果下次报的是“463 vs 465”这类新数字，把差值加进 `MarvellAirPort.hpp` 那段 padding
-即可——装载器每次都会把两个数字打出来。
+即可——装载器每次都会把两个数字打出来。补上这 6 个之后，15.8.3 上这条错误消失，装载器前进到
+下一关（§7.5.7）。
+
+### 7.5.7 `Failed to bind '__ZN15IO80211WorkLoop8workLoopEv' … as could not find a kext which exports this symbol`
+
+完整报错（15.8.3 实测，vtable 那关过了之后）：
+
+```
+Error Domain=KMErrorDomain Code=31 "Error occurred while building a collection: 
+    1: One or more binaries has an error which prevented linking.  See other errors.
+    2: Could not use 'org.marvellw8897.MarvellAirPort' because: Failed to bind
+       '__ZN15IO80211WorkLoop8workLoopEv' in 'org.marvellw8897.MarvellAirPort'
+       (at offset 0xa857 in __TEXT, __text) as could not find a kext which exports
+       this symbol"
+```
+
+这一条和依赖、plist、SIP 全都无关：依赖解析早就全过了（`com.apple.iokit.IO80211Family
+1200.13.1` 已写进 OSBundleLibraries）。装载器在**绑定符号**这一步失败——我们的二进制引用了
+`IO80211WorkLoop::workLoop()`，而 15.8.3 的 IO80211Family 并没有把这个符号导出给第三方 kext。
+
+这类错误的判别方法很简单：报错里的符号能在 `nm -u` 的未定义符号表里用 `c++filt` 反解出
+来，就是“我们引用了运行中系统不提供的 API”。已被验证**能**绑定的（15.8.3 实测通过）：
+`IO80211Controller::init/free/start/stop/createInterface/configureInterface/attachInterface/
+detachInterface/dataLinkLayerAttachComplete`。
+
+修法（`src/kext/MarvellAirPort.cpp` 的 `createWorkLoop()`）：改用公开工厂
+`IOWorkLoop::workLoop()`（属于 `com.apple.kpi.iokit`，任何系统都绑定得到）。家族只需要
+“一个”工作循环，它会通过 `getWorkLoop()` 这个虚函数拿到我们的那一个，所以接口层不受影响。
+同一处还去掉了 `IO80211Controller::getWorkLoop()` 这个回落调用——qualified 调用又是一根要
+绑定的符号，而 `createWorkLoop()` 失败时 `start()` 早就返回了，没有回落的必要。
+
+一般规律，以后写这块代码时按它判断：`include/Airport` 下 vendored 的私有接口，
+**虚函数**（走 vtable）和“在家族自己创建的对象上调用方法”是安全的；**静态成员函数或
+qualified 调用的非虚函数**需要在装载时绑定符号，15.x 上随时可能不导出。`scripts/check-kext.sh`
+的 `private family symbols` 段就是给这类符号留的闸门——再遇到新的，把符号名加进那段即可。
 
 ### 7.6 加载后没有 Wi-Fi 接口
 

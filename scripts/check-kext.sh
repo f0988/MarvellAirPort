@@ -106,6 +106,18 @@ if grep -q 'IO80211Interface10gMetaClassE' "${TMP}.undef"; then
 fi
 echo "   none"
 
+echo "== private family symbols"
+# Every undefined symbol has to be bound against the kexts in the collection, and
+# 15.8.3's IO80211Family does not export all of the API vendored under
+# include/Airport.  Each hit below is a load-time "Failed to bind" (Code=31,
+# docs 7.5.7), not a dependency problem:
+#   IO80211WorkLoop::workLoop()  -- the loop now comes from IOWorkLoop instead.
+if grep -q 'IO80211WorkLoop8workLoopEv' "${TMP}.undef"; then
+    grep 'IO80211WorkLoop' "${TMP}.undef" >&2
+    fail "bundle still calls IO80211WorkLoop::workLoop(); 15.8.3 does not export it (docs 7.5.7)"
+fi
+echo "   none"
+
 echo "== firmware image"
 # The image is a strong symbol, so the linker records its size in the symbol
 # table.  A build without the vendor blob (CI, via --allow-fw-stub) links a

@@ -126,7 +126,7 @@ Nothing "continues anyway".
   `now_ms`, `get_random`. The field order is taken from
   `include/marvell/mv_station.h:219`; every op is a static member of
   `MarvellAirPort` whose `ctx` is the instance.
-* **The tick** is an `IOTimerEventSource` on the same `IO80211WorkLoop`, period
+* **The tick** is an `IOTimerEventSource` on the same `IOWorkLoop`, period
   `MV_STATION_TICK_MS` (250 ms). Two reasons for that choice: the work loop
   serialises it against the command gate, so a tick cannot start in the middle
   of a command, and every op it triggers runs on the work-loop thread, where
@@ -278,7 +278,7 @@ marked `/* PRIVATE: ... */`.
 | `IO80211Controller::dataLinkLayerAttachComplete` | link up | `:194` |
 | `IO80211Controller::requiresExplicitMBufRelease` | mbuf ownership | `:199` |
 | `IO80211Interface` + `inputPacket/setLinkState/update*Property/setLinkQualityMetric/updateLinkStatus/updateLinkSpeed` | `MarvellAirPortLink.cpp` | `include/Airport/IO80211Interface.h` |
-| `IO80211WorkLoop::workLoop()` | `createWorkLoop()` | `include/Airport/IO80211WorkLoop.h` |
+| `IOWorkLoop::workLoop()` (public; the family's `IO80211WorkLoop::workLoop()` is not exported on 15.8.3) | `createWorkLoop()` | `<IOKit/IOWorkLoop.h>` |
 | `IO80211LinkState` (`kIO80211NetworkLinkUp/Down`) | link state | `apple80211_var.h:598` |
 | `apple80211req`, `SIOCGA80211`, `SIOCSA80211`, `APPLE80211_IOC_*` | ioctl | `apple80211_ioctl.h` |
 | `apple80211_*_data`, `apple80211_key`, `apple80211_scan_result`, `APPLE80211_CAP_*`, `APPLE80211_C_FLAG_*`, `APPLE80211_S_*`, `APPLE80211_AUTHTYPE_*`, `APPLE80211_CIPHER_*`, `APPLE80211_KEY_BUFF_LEN`, `APPLE80211_VERSION` | ioctl + scan + keys | `apple80211_ioctl.h`, `apple80211_var.h` |
@@ -309,7 +309,7 @@ personality matches and the class lookup fails at load time.
 `mbuf_get`, `mbuf_copyback`, `mbuf_data`, `mbuf_len`, `mbuf_next`,
 `MBUF_DONTWAIT`, `MBUF_TYPE_DATA` (`<sys/kpi_mbuf.h>`); `mach_absolute_time()`,
 `absolutetime_to_nanoseconds()` (`<kern/clock.h>`); `IOTimerEventSource`
-(`timerEventSource`, `setTimeout`, `cancelTimeout`) and `IO80211WorkLoop::
+(`timerEventSource`, `setTimeout`, `cancelTimeout`) and `IOWorkLoop::
 addEventSource`/`removeEventSource`.
 
 `read_random(void *, unsigned int)` is the one KPI whose header
@@ -451,11 +451,12 @@ resolve library" and the fix is the identifier, not the code.
    round, every request logs "is neither SIOCGA80211 … nor SIOCSA80211" and
    returns `kIOReturnError` — loud and non-corrupting, but nothing works until
    the two parameters are swapped in `apple80211Request()`.
-3. **`IO80211WorkLoop::workLoop()` ownership.** The accessor returns the family's
-   singleton. This build neither retains nor releases it — `free()` only drops the
-   pointer — because releasing an object we did not retain would over-release and
-   panic. If the family actually hands out a +1 reference, the cost is one leaked
-   work loop reference at unload, which is the safer of the two mistakes.
+3. **Work loop ownership.** `createWorkLoop()` now calls the public
+   `IOWorkLoop::workLoop()` factory instead of the family's private
+   `IO80211WorkLoop::workLoop()`: 15.8.3 does not export the latter and the
+   loader refuses to bind it (docs 7.5.7). The loop lives as long as the service;
+   `free()` only drops the pointer, because the superclass releases the loop on
+   the way down and a second release panics at unload.
 4. **BAR index.** `getDeviceMemoryWithIndex(2)` follows `_src/pcie.c:2967`
    (`pci_iomap(pdev, 2, 0)`), but `_src/notes.md` shows only that BAR2 is mapped
    with length 0x100000, not that it is the register file. If the call returns
@@ -483,7 +484,7 @@ resolve library" and the fix is the identifier, not the code.
    convenience, both of which are predictable. There is no stub for it in
    `scripts/build-kext.sh`.
 10. **`IOTimerEventSource` wiring.** The 250 ms tick is created in
-    `createGateAndInterrupt()` and added to `IO80211WorkLoop`, so the work loop
+    `createGateAndInterrupt()` and added to `IOWorkLoop`, so the work loop
     serialises it against the command gate. That it really does (and that a
     tick cannot interleave with a gate action on 15.x) is an assumption about
     the work-loop implementation, not something the vendored headers state; the
@@ -524,7 +525,7 @@ resolve library" and the fix is the identifier, not the code.
 * Kernel C++: no exceptions, no STL, no RTTI, `new`/`release` on `OSObject`
   subclasses only, no blocking in the interrupt path.
 * All command traffic and all ring access is serialised through one
-  `IOCommandGate` on the controller's `IO80211WorkLoop`; `mv_dev_send()` polls
+  `IOCommandGate` on the controller's `IOWorkLoop`; `mv_dev_send()` polls
   `HOST_INT_STATUS` itself, so an interrupt handler running concurrently would
   eat the completion bit it waits for. The interrupt event source and the gate
   share that work loop, which is what makes it safe.

@@ -424,10 +424,11 @@ void MarvellAirPort::free(void)
                 (const void *)fInterrupt);
     }
     /*
-     * The work loop came from IO80211WorkLoop::workLoop(), a static accessor
-     * into the family's own singleton.  We never retained it, so we must not
-     * release it either: releasing someone else's object is how a kext
-     * panics at unload time.  Dropping the pointer is the whole cleanup.
+     * IOWorkLoop::workLoop() hands back one reference and the loop lives as
+     * long as the service does; it is not released here, because the
+     * superclass drops the loop it created on the way down (IOService::free)
+     * and a second release panics at unload.  Dropping the pointer is the
+     * whole cleanup, as it was before this used the family's singleton.
      */
     fWorkLoop = NULL;
     IO80211Controller::free();
@@ -582,22 +583,38 @@ bool MarvellAirPort::createWorkLoop(void)
     if (fWorkLoop != NULL) {
         return true;
     }
-    /* PRIVATE: IO80211WorkLoop::workLoop() (include/Airport/IO80211WorkLoop.h) */
-    fWorkLoop = IO80211WorkLoop::workLoop();
+    /*
+     * IOWorkLoop::workLoop() is the public factory and part of
+     * com.apple.kpi.iokit, so it binds on every system.
+     *
+     * This used to call IO80211WorkLoop::workLoop(), the family's private
+     * static accessor (include/Airport/IO80211WorkLoop.h).  15.8.3 does not
+     * export it, and the loader says so exactly once per load:
+     *
+     *   Failed to bind '__ZN15IO80211WorkLoop8workLoopEv' ... as could not
+     *   find a kext which exports this symbol
+     *
+     * The family only needs *a* work loop; it reaches this one through the
+     * getWorkLoop() override below, so nothing else changes.
+     */
+    fWorkLoop = IOWorkLoop::workLoop();
     if (fWorkLoop == NULL) {
-        MV_LOGE("workloop: IO80211WorkLoop::workLoop() returned NULL");
+        MV_LOGE("workloop: IOWorkLoop::workLoop() returned NULL");
         return false;
     }
-    MV_LOGI("workloop: %s", "IO80211WorkLoop ready");
+    MV_LOGI("workloop: %s", "IOWorkLoop ready");
     return true;
 }
 
 IOWorkLoop *MarvellAirPort::getWorkLoop(void) const
 {
-    if (fWorkLoop != NULL) {
-        return fWorkLoop;
-    }
-    return IO80211Controller::getWorkLoop();
+    /*
+     * Deliberately no fallback to IO80211Controller::getWorkLoop(): a
+     * qualified call is one more symbol the loader has to bind, and there is
+     * nothing to fall back to -- createWorkLoop() either produced a loop or
+     * start() has already failed.
+     */
+    return fWorkLoop;
 }
 
 bool MarvellAirPort::createGateAndInterrupt(void)

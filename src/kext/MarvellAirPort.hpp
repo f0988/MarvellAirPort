@@ -32,6 +32,7 @@
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
@@ -139,7 +140,7 @@ struct mv_scan_entry {
 
 /*
  * PRIVATE: IO80211Controller (include/Airport/IO80211Controller.h),
- *          IO80211Interface, IO80211WorkLoop, IO80211LinkState,
+ *          IO80211Interface, IO80211LinkState,
  *          apple80211_* data structures (apple80211_ioctl.h/_var.h).
  */
 class MarvellAirPort : public IO80211Controller {
@@ -369,7 +370,7 @@ private:
     IOCommandGate *fGate;               /* owned, added to fWorkLoop */
     IOInterruptEventSource *fInterrupt; /* owned, added to fWorkLoop */
     IOTimerEventSource *fTimer;         /* owned, added to fWorkLoop */
-    IO80211WorkLoop *fWorkLoop;         /* borrowed singleton, never released */
+    IOWorkLoop *fWorkLoop;              /* created in createWorkLoop(), kept for life */
     /*
      * The interface object belongs to the 802.11 family: it is created by
      * IO80211Controller::createInterface() and only borrowed here, so that we
