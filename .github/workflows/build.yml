@@ -1,0 +1,92 @@
+name: build
+
+# There is no macOS SDK on the development host for this project, so the kext
+# half of the build runs here and only here.  The portable core is exercised on
+# Linux as well, which is where the unit tests actually run.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: portable core (host tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (gcc, -Werror)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Firmware inspector (only when a vendor image is present)
+        # The blob is not redistributed, so most checkouts have no image.  When
+        # one is present, the inspector must accept it: a malformed chain there
+        # is a real failure, not a skip.
+        run: |
+          if [ -f firmware/pcie8897_uapsta.bin ]; then
+            ./build/mv_fwinfo firmware/pcie8897_uapsta.bin
+          else
+            echo "no firmware image in this checkout; skipping"
+          fi
+
+      - name: Configure (clang, sanitizers)
+        run: >
+          cmake -S . -B build-asan
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build (sanitizers)
+        run: cmake --build build-asan --parallel
+
+      - name: Unit tests (sanitizers)
+        run: ctest --test-dir build-asan --output-on-failure
+
+      - name: Freestanding compile check
+        # The kext cannot include libc headers.  Compiling every core file
+        # without MV_HOST_TEST proves the freestanding branches still compile.
+        run: |
+          set -e
+          mkdir -p build-freestanding
+          for f in src/core/*.c src/crypto/*.c; do
+            gcc -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes \
+                -Wstrict-prototypes -Iinclude -c "$f" \
+                -o "build-freestanding/$(basename "${f%.c}").o"
+          done
+
+  kext:
+    name: kext (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          clang++ --version
+
+      - name: Build kernel extension
+        run: bash scripts/build-kext.sh
+
+      - name: Verify bundle structure
+        run: bash scripts/check-kext.sh
+
+      - name: Upload kext
+        uses: actions/upload-artifact@v4
+        with:
+          name: MarvellAirPort-kext
+          path: build/kext/*.kext
+          if-no-files-found: error

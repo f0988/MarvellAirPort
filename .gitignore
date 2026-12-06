@@ -1,0 +1,32 @@
+# Build products
+build/
+build-*/
+DerivedData/
+*.o
+*.a
+*.dylib
+*.kext
+*.dSYM/
+compile_commands.json
+
+# Xcode
+*.xcuserstate
+xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Testing/
+
+# Python
+__pycache__/
+*.pyc
+
+# Local capture logs / dumps
+*.log
+captures/
+firmware/*.bin.extracted
+# Vendor firmware is never committed (see NOTICE)
+firmware/*.bin

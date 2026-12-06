@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+    "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+    MarvellAirPort - IOKit personality for the Marvell 88W8897 (PCI 11ab:2b38).
+
+    SPDX-License-Identifier: GPL-2.0-or-later
+
+    The IOClass value must match the C++ class name exactly: it is looked up
+    with the kernel's C++ symbol lookup, so "MarvellAirPort" has to be the
+    class declared in src/kext/MarvellAirPort.hpp.
+-->
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>English</string>
+    <key>CFBundleExecutable</key>
+    <string>MarvellAirPort</string>
+    <key>CFBundleIdentifier</key>
+    <string>org.marvellw8897.MarvellAirPort</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>MarvellAirPort</string>
+    <key>CFBundlePackageType</key>
+    <string>KEXT</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.7.0</string>
+    <key>CFBundleSignature</key>
+    <string>????</string>
+    <key>CFBundleVersion</key>
+    <string>0.7.0</string>
+
+    <key>IOKitPersonalities</key>
+    <dict>
+        <key>MarvellAirPort</key>
+        <dict>
+            <key>CFBundleIdentifier</key>
+            <string>org.marvellw8897.MarvellAirPort</string>
+            <key>IOClass</key>
+            <string>MarvellAirPort</string>
+            <key>IOMatchCategory</key>
+            <string>IODefaultMatchCategory</string>
+            <key>IONetworkRootType</key>
+            <string>airport</string>
+            <key>IOPCIPrimaryMatch</key>
+            <string>0x2b3811ab</string>
+            <key>IOProbeScore</key>
+            <integer>1000</integer>
+            <key>IOProviderClass</key>
+            <string>IOPCIDevice</string>
+        </dict>
+    </dict>
+
+    <key>OSBundleLibraries</key>
+    <dict>
+        <!-- PRIVATE: IO80211Controller, IO80211Interface, IO80211WorkLoop -->
+        <key>com.apple.iokit.IO80211FamilyLegacy</key>
+        <string>1.0</string>
+        <!-- PRIVATE: IOEthernetController, IONetworkInterface, mbuf plumbing -->
+        <key>com.apple.iokit.IONetworkingFamily</key>
+        <string>1.0</string>
+        <!-- PRIVATE: IOPCIDevice::configRead*, setMemoryEnable, ... -->
+        <key>com.apple.iokit.IOPCIFamily</key>
+        <string>1.0</string>
+        <key>com.apple.kpi.bsd</key>
+        <string>1.0</string>
+        <key>com.apple.kpi.iokit</key>
+        <string>1.0</string>
+        <key>com.apple.kpi.libkern</key>
+        <string>1.0</string>
+        <key>com.apple.kpi.mach</key>
+        <string>1.0</string>
+    </dict>
+
+    <key>OSBundleRequired</key>
+    <string>Network-Root</string>
+</dict>
+</plist>

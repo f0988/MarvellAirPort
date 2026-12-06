@@ -1,0 +1,60 @@
+# NOTICE — third-party code and provenance
+
+MarvellAirPort is licensed under the **GNU General Public License, version 2 or
+later** (see `LICENSE`), because it incorporates material from GPL-2.0 covered
+sources listed below.
+
+## Linux `mwifiex` — GPL-2.0
+
+Source: `drivers/net/wireless/marvell/mwifiex/` in the Linux kernel,
+<https://github.com/torvalds/linux/tree/master/drivers/net/wireless/marvell/mwifiex>
+
+What was derived (behaviour and constant values, reimplemented in portable C;
+no kernel source text is copied verbatim):
+
+| MarvellAirPort | Reference |
+|---|---|
+| `include/marvell/mv_pcie.h` register map, doorbell bits, ring geometry and pointer arithmetic | `pcie.h`, `pcie.c` |
+| `include/marvell/mv_bd.h` PFU/event descriptor layouts | `pcie.h` (`struct pfu_desc`, `struct mwifiex_evt_buf_desc`) |
+| `src/core/mv_fw.c` firmware image block format and Wi-Fi payload extraction | `fw.h` (`struct fw_header`, `struct mwifiex_fw_data`), `pcie.c` (`mwifiex_extract_wifi_fw`) |
+| `src/core/mv_fwdl.c` boot-helper download protocol and readiness handshake | `pcie.c` (`mwifiex_prog_fw_w_helper`, `mwifiex_check_fw_status`) |
+| `include/marvell/mv_mlan.h` command ids, action codes, firmware header | `fw.h` (`struct host_cmd_ds_command`, `HostCmd_CMD_*`, `HostCmd_ACT_*`), `cmdevt.c` |
+| command and response layouts in `src/core/mv_cmd.c` | `fw.h`, `sta_cmd.c`, `scan.c`, `join.c` |
+| scan/association/TLV parsing conventions in `src/core/mv_scan.c` | `scan.c`, `sta_cmd.c`, `util.c` |
+| WPA2 key-installation TLV format | `sta_cmd.c` (`mwifiex_cmd_802_11_key_material*`) |
+
+The Linux sources are GPL-2.0; the derived material keeps that licence.
+
+## itlwm Apple-header transcriptions — GPL-2.0
+
+Source: <https://github.com/OpenIntelWireless/itlwm>, `include/Airport/`
+
+Files vendored byte-identically into `include/Airport/`:
+`IO80211Controller.h`, `IO80211Interface.h`, `IO80211WorkLoop.h`,
+`IO80211WorkQueue.h`, `IO80211InfraInterface.h`, `IO80211VirtualInterface.h`,
+`apple80211_ioctl.h`, `apple80211_var.h`, plus a local `README.md` recording
+the exact commit and the scope of each file. These are Apple-originated
+declarations transcribed by the itlwm project and redistributed under
+GPL-2.0. They are **private API** and carry no compatibility promise.
+
+## samjay22/MarvellW8897
+
+Source: <https://github.com/samjay22/MarvellW8897>
+
+Consulted for project framing, the firmware filename and the statement that
+its own driver is not functional. **No source code from that repository was
+copied into MarvellAirPort.** Its firmware blob is not redistributed here.
+
+## Standards and test vectors
+
+AES test vectors are from the FIPS-197 standard; SHA-1 and HMAC-SHA1 vectors
+from FIPS-180-4 and RFC 2202; the WPA2 PRF follows IEEE 802.11-2016 §12.7.1.2.
+The cipher implementations in `src/crypto/` are original code.
+
+## Firmware
+
+`pcie8897_uapsta.bin` / `pcie8897_uapsta_a0.bin` are Marvell/NXP firmware
+images. They are **not** included in this repository and are not covered by its
+licence. Users must obtain them under whatever terms Marvell/NXP or the device
+vendor provides. The driver treats them as opaque blobs and performs only
+structural validation (block chain consistency), not authentication.
