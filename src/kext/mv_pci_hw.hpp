@@ -24,8 +24,7 @@
 #define MARVELL_MV_PCI_HW_HPP
 
 #include <IOKit/IOService.h>
-#include <IOKit/IOMemoryDescriptor.h>
-#include <IOKit/IOMemoryMap.h>
+#include <IOKit/IOMemoryDescriptor.h>  /* also declares IOMemoryMap */
 #include <IOKit/pci/IOPCIDevice.h>
 
 extern "C" {
