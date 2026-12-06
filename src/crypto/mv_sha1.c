@@ -112,7 +112,7 @@ void mv_sha1_final(mv_sha1_ctx *ctx, uint8_t out[MV_SHA1_DIGEST_LEN])
     mv_memset(pad, 0, sizeof(pad));
     pad[0] = 0x80;
     for (i = 0; i < 8; i++)
-        pad[pad_len + i] = (uint8_t)(bits >> (56 - 8 * i));
+        pad[pad_len + (size_t)i] = (uint8_t)(bits >> (56 - 8 * i));
     mv_sha1_update(ctx, pad, pad_len + 8);
 
     for (i = 0; i < 5; i++) {

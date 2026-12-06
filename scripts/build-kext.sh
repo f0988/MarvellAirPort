@@ -29,6 +29,38 @@ if [ ! -f "${PLIST_SRC}" ]; then
     exit 1
 fi
 
+# Kernel IOKit classes (IOCommandGate, IOService, IOPCIDevice, ...) and the BSD
+# KPI headers (<sys/kpi_mbuf.h>, <kern/clock.h>) are not on the default search
+# path: they ship in Kernel.framework, never in the user-space IOKit.framework.
+# Xcode puts it inside the macOS SDK; a machine with only a Kernel Debug Kit has
+# it under /Library/Developer/KDKs.  Without adding Kernel.framework/Headers,
+# <IOKit/IOCommandGate.h> matches the user-space IOKit framework (which has no
+# such header) and the build stops with "file not found".
+SDKROOT="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+KERNEL_FRAMEWORK=""
+KERNEL_CANDIDATES=(
+    "${SDKROOT}/System/Library/Frameworks/Kernel.framework"
+    "$(xcode-select -p 2>/dev/null || true)/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks/Kernel.framework"
+)
+for candidate in "${KERNEL_CANDIDATES[@]}"; do
+    if [ -d "${candidate}/Headers/IOKit" ]; then
+        KERNEL_FRAMEWORK="${candidate}"
+        break
+    fi
+done
+if [ -z "${KERNEL_FRAMEWORK}" ]; then
+    KDK_ROOT="$(ls -d /Library/Developer/KDKs/KDK_*.kdk 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [ -n "${KDK_ROOT}" ] && [ -d "${KDK_ROOT}/System/Library/Frameworks/Kernel.framework/Headers/IOKit" ]; then
+        KERNEL_FRAMEWORK="${KDK_ROOT}/System/Library/Frameworks/Kernel.framework"
+    fi
+fi
+if [ -z "${KERNEL_FRAMEWORK}" ]; then
+    echo "error: Kernel.framework headers not found." >&2
+    echo "       looked in ${SDKROOT} and /Library/Developer/KDKs." >&2
+    echo "       install a Kernel Debug Kit, or select an Xcode whose SDK ships them." >&2
+    exit 1
+fi
+
 # Cheapest checks first: a misspelled core symbol or a wrong argument count costs
 # a full SDK compile to find otherwise, and the checker runs in a second.
 if command -v python3 >/dev/null 2>&1; then
@@ -45,12 +77,22 @@ mkdir -p "${OBJ}" "${BUNDLE}/Contents/MacOS"
 CPPFLAGS=(
     -I"${ROOT}/include"
     -I"${ROOT}/include/Airport"
+    -I"${KERNEL_FRAMEWORK}/Headers"
+    -I"${KERNEL_FRAMEWORK}/PrivateHeaders"
     -D__IO80211_TARGET=__MAC_12_0
     -DKERNEL=1
     -D__KERNEL__=1
 )
-CFLAGS=(-std=c99 -mkernel -O2 -g -fno-builtin -fvisibility=hidden -Wall -Wextra -Werror)
-CXXFLAGS=(-std=c++17 -fapple-kext -fno-exceptions -fno-rtti -fno-threadsafe-statics
+# -isysroot with an empty value is a hard clang error, and xcrun can fail on a
+# host whose command line tools are not selected yet.
+if [ -n "${SDKROOT}" ]; then
+    CPPFLAGS+=(-isysroot "${SDKROOT}")
+fi
+# The bundle is an Intel kext (the 8897 shipped in x86_64 Macs) and the linker
+# below asks for x86_64, so the objects must be built for that slice as well.
+# On an Apple silicon runner clang would otherwise default to arm64.
+CFLAGS=(-std=c99 -arch x86_64 -mkernel -O2 -g -fno-builtin -fvisibility=hidden -Wall -Wextra -Werror)
+CXXFLAGS=(-std=c++17 -arch x86_64 -fapple-kext -fno-exceptions -fno-rtti -fno-threadsafe-statics
           -nostdinc++ -mkernel -O2 -g -fno-builtin -fvisibility=hidden -Wall -Wextra -Werror)
 
 SRCS_C=("${ROOT}"/src/core/*.c "${ROOT}"/src/crypto/*.c)
