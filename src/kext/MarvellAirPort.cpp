@@ -4001,13 +4001,16 @@ const char *MarvellAirPort::requestName(int type)
 
 /*
  * Vtable padding for 15.x -- see MarvellAirPort.hpp for why these exist.
- * They are pure padding: nothing in this driver calls them, and the framework
- * cannot, because it does not know the names.
+ *
+ * Nothing in this driver calls them, but the framework can: they occupy the
+ * indices 15.8.3 uses for the reserved slots it has consumed, and a call goes
+ * by index, not by name.  Returning zero keeps the return register defined
+ * whatever the unknown signature expects (false / NULL / 0).
  */
-void MarvellAirPort::mvVtablePad0(void) {}
-void MarvellAirPort::mvVtablePad1(void) {}
-void MarvellAirPort::mvVtablePad2(void) {}
-void MarvellAirPort::mvVtablePad3(void) {}
-void MarvellAirPort::mvVtablePad4(void) {}
-void MarvellAirPort::mvVtablePad5(void) {}
+unsigned long MarvellAirPort::mvVtablePad0(void) { return 0; }
+unsigned long MarvellAirPort::mvVtablePad1(void) { return 0; }
+unsigned long MarvellAirPort::mvVtablePad2(void) { return 0; }
+unsigned long MarvellAirPort::mvVtablePad3(void) { return 0; }
+unsigned long MarvellAirPort::mvVtablePad4(void) { return 0; }
+unsigned long MarvellAirPort::mvVtablePad5(void) { return 0; }
 

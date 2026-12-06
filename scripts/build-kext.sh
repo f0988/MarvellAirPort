@@ -89,6 +89,16 @@ if [ -z "${KERNEL_FRAMEWORK}" ]; then
     exit 1
 fi
 
+# The vtable-length check kmutil runs compares this build against the running
+# superclass, and the base classes' virtuals come from whichever SDK is selected
+# here -- not from the vendored include/Airport headers.  Print it, so a later
+# "Malformed vtable.  Super class has N entries" report can be matched against
+# the toolchain that produced the binary (docs 7.5.6).
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)"
+echo "== toolchain"
+echo "   SDK: ${SDKROOT:-<unset>}${SDK_VERSION:+ (${SDK_VERSION})}"
+echo "   Kernel.framework: ${KERNEL_FRAMEWORK}"
+
 # The final link needs the three kext runtime libraries: libkmod/libkmodc++
 # provide the _start/_stop trampolines kmod_info points at and the C++ runtime
 # the kernel dialect expects, libcc_kext the freestanding memcpy/strcmp the

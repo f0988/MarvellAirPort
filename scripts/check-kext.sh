@@ -116,7 +116,17 @@ if grep -q 'IO80211WorkLoop8workLoopEv' "${TMP}.undef"; then
     grep 'IO80211WorkLoop' "${TMP}.undef" >&2
     fail "bundle still calls IO80211WorkLoop::workLoop(); 15.8.3 does not export it (docs 7.5.7)"
 fi
-echo "   none"
+# The loader reports one unbindable symbol per load, so a plain "looks fine" here
+# is not proof: list everything the binary imports from the Wi-Fi stack.  A
+# symbol in this list that the loader then refuses gets its own hard check above,
+# and the list is what to compare against when that happens.
+family="$(grep -E 'IO80211|Apple80211|IOSkywalk' "${TMP}.undef" || true)"
+if [ -z "${family}" ]; then
+    echo "   nobody: no undefined IO80211/Apple80211/IOSkywalk symbols"
+else
+    echo "   undefined Wi-Fi stack symbols (each one must be exported by the collection):"
+    printf '%s\n' "${family}" | sed 's/^/      /'
+fi
 
 echo "== firmware image"
 # The image is a strong symbol, so the linker records its size in the symbol

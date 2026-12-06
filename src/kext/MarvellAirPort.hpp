@@ -207,23 +207,38 @@ public:
      *   Malformed vtable.  Super class '__ZTV17IO80211Controller' has 463
      *   entries vs subclass '__ZTV14MarvellAirPort' with 457 entries
      *
-     * The vendored IO80211Controller.h declares 16 reserved slots
-     * (OSMetaClassDeclareReservedUnused 0..15); the class in 15.8.3 has six
-     * more entries than that.  Editing Apple's reserved-slot list would tie the
-     * binary to one guess at a layout we cannot read, so the six entries are
-     * ours instead: a subclass may always append virtuals, and no framework
-     * code will ever call methods only this class declares.  Their bodies do
-     * nothing (MarvellAirPort.cpp).
+     * Why a subclass compiled from our header is short by six entries:
+     * IO80211Controller.h ends its virtual list with sixteen
+     * OSMetaClassDeclareReservedUnused() slots.  That macro declares nothing,
+     * so it adds nothing to the vtable the subclass is compiled with -- it only
+     * reserves the *positions* for the class's vendor.  A class built today
+     * therefore has as many entries as Apple has since consumed reserved
+     * slots, and 15.8.3 has consumed six.
+     *
+     * Those slots sit at the very end of the superclass vtable (they are its
+     * last declaration before the data filler), so appending virtuals here puts
+     * them at the same indices, in order.  That is all kmutil's length check
+     * needs, and it is why the count below must stay in step with the number
+     * the loader prints.
+     *
+     * The entries are NOT unreachable, whatever their names: the framework
+     * dispatches through the index, so if it calls one of its six new methods
+     * on this object, the body below runs instead.  We cannot know those
+     * signatures, so each one returns zero -- the neutral value for a bool
+     * (false), a pointer (NULL) and an integer result (0) alike -- instead of
+     * leaving the return register holding whatever the previous call left
+     * there.  Naming them mvVtablePad* keeps them out of the way: nothing in
+     * this driver calls them.
      *
      * If a later build reports a bigger superclass table, raise the count here
      * -- the loader prints both numbers, and the delta is the number to add.
      */
-    virtual void mvVtablePad0(void);
-    virtual void mvVtablePad1(void);
-    virtual void mvVtablePad2(void);
-    virtual void mvVtablePad3(void);
-    virtual void mvVtablePad4(void);
-    virtual void mvVtablePad5(void);
+    virtual unsigned long mvVtablePad0(void);
+    virtual unsigned long mvVtablePad1(void);
+    virtual unsigned long mvVtablePad2(void);
+    virtual unsigned long mvVtablePad3(void);
+    virtual unsigned long mvVtablePad4(void);
+    virtual unsigned long mvVtablePad5(void);
 
 private:
     /* --- bring-up stages, in order ------------------------------------ */

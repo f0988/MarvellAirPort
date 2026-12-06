@@ -170,13 +170,14 @@ fi
 #      "Has weak references but does not test for them"
 # 两种都必然装不上，所以在改动系统之前就拦下来说清楚。
 require_linkable() {   # $1 = bundle 路径
-    local bin="$1/Contents/MacOS/${NAME}" weak syms fwsize fwlen
+    local bin="$1/Contents/MacOS/${NAME}" weak syms fwsize fwlen binsize
     [ -f "${bin}" ] || return 0
     have nm || return 0
     if [ "${FORCE}" = 1 ]; then
         # 用户明确要求装就不再拦；但把看到的东西打出来，别让“跳过预检”变成
         # “什么都不知道”。
         note "跳过 kext 形态预检（--force）"
+        note "kext 二进制: $(stat -f%z "${bin}" 2>/dev/null || echo '?') 字节"
         note "固件符号: $(nm -S "${bin}" 2>/dev/null | awk '$NF == "_mv_fw_8897_bin" { print $2; exit }' || true)"
         return 0
     fi
@@ -208,6 +209,13 @@ require_linkable() {   # $1 = bundle 路径
     # 不足以证明镜像真的是空的（带真固件的 bundle 约 900 KB）；而拦错一次就是
     # 把一次正当安装挡在门外，代价比漏报大。真要确认，用:
     #   nm -S <bin> | awk '$NF == "_mv_fw_8897_bin"'
+    # 二进制体积先报出来：带真固件的 build 约 900 KB，占位 stub 只有一百多 KB，
+    # 这个数不依赖 nm 的格式，比解析符号尺寸可靠。
+    binsize="$(stat -f%z "${bin}" 2>/dev/null || echo 0)"
+    note "kext 二进制: ${binsize} 字节"
+    if [ "${binsize}" -gt 0 ] && [ "${binsize}" -lt 400000 ]; then
+        warn "二进制偏小（< 400 KB）：更像链接了占位固件的构建，真镜像的 build 约 900 KB。"
+    fi
     fwsize="$(awk '$NF == "_mv_fw_8897_bin" { print $2; exit }' "${syms}.S" || true)"
     rm -f "${syms}" "${syms}.u" "${syms}.S"
     case "${fwsize}" in *[!0-9a-fA-F]*) fwsize="" ;; esac

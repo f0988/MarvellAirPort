@@ -748,15 +748,23 @@ subclass '__ZTV14MarvellAirPort' with 457 entries"
 
 出现这条，说明元类符号和依赖两关都过了，装载器进到了**vtables 校验**：它拿我们编出来的
 `MarvellAirPort` 虚函数表和运行中 `IO80211Controller` 的比，要求子类的表**不短于**父类。
-我们的表只有 457 项，15.8.3 的父类有 463 项——差 6 项，因为 vendored 的
-`include/Airport/IO80211Controller.h` 比 15.8.3 少声明了 6 个虚函数槽位（它只声明了
-`OSMetaClassDeclareReservedUnused` 0..15）。
 
-这个差值跟依赖、SIP、签名都无关，改 plist 没有用，只能让编出来的表变长。做法
-（`src/kext/MarvellAirPort.hpp`、`MarvellAirPort.cpp`）：在 `MarvellAirPort` 自己末尾补
-6 个空的虚函数 `mvVtablePad0`…`mvVtablePad5`。C++ 允许子类追加虚函数，装载器只要求
-“不短于父类”，所以这 6 项合法地补齐了缺口，而且它们不会产生任何新的未定义符号
-（这正是我们修元类符号时想避免的东西）。
+差 6 项的原因在头文件的写法上，不在我们的代码里：`include/Airport/IO80211Controller.h`
+的虚函数列表最后是 16 个 `OSMetaClassDeclareReservedUnused(IO80211Controller, 0..15)`。
+这个宏**什么都不声明**，所以它一个虚表项都不产生，它的作用只是替苹果自己预留“位置”。
+于是用这份头文件编出来的子类，表的长度就等于“苹果到今天为止用掉了几个预留槽”，
+15.8.3 用掉了 6 个，所以我们比它短 6 项。（不是头文件“少写了 6 个虚函数”，而是那 6 个
+函数在头文件里根本不会出现在虚表里。）
+
+做法（`src/kext/MarvellAirPort.hpp`、`MarvellAirPort.cpp`）：在 `MarvellAirPort` 类末尾补
+6 个虚函数 `mvVtablePad0`…`mvVtablePad5`。预留槽位在父类里就是**最后**一批声明（在
+`protected: uint8_t filler[0x500]` 之前），所以追加在自己末尾正好落在同样的下标上、顺序一致。
+它们不产生任何新的未定义符号（这正是修元类符号时想避免的东西）。
+
+**这 6 项不是不可达的死代码**：虚函数调用是按**下标**分派的，框架调它自己的第 N 个新方法时，
+落到的就是我们第 N 个 pad。我们不知道那些方法的签名，所以每个 pad 都 `return 0`——
+对 bool 是 false、对指针是 NULL、对整型是 0，比让返回寄存器留着上一次调用的垃圾值要安全。
+这也是不把它们写成 `void` 空函数体的原因。
 
 为什么不去改 Apple 的 reserved 槽位：改 `IO80211Controller.h` 意味着押注 15.8.3 的
 虚函数顺序与我们手上这份头文件一致；补自己的槽位不需要知道 Apple 的顺序。
