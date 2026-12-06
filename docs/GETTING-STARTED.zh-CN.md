@@ -247,12 +247,20 @@ PY
 **少了这个文件不能构建**：链接会报 `undefined symbol: _mv_fw_8897_bin`，这是有意的，
 因为弱引用版本虽然能链出来，却会在加载时被拒（§7.5.3）。
 
-没有厂商镜像的构建机（主要就是 CI）可以传 `--allow-fw-stub`，或设
-`MV_ALLOW_FW_STUB=1`。它链进去的数组长度是 0：链接与符号检查照常通过，
-`firmwareImage()` 却返回 NULL，probe 一定会失败。这种产物只是用来验证源码还能编译，
-`scripts/check-kext.sh` 会打印 `WARNING: … byte stub firmware`，
-`scripts/一键安装.command` 会直接拒绝安装它。`.github/workflows/build.yml` 的 kext
-作业就是这么跑的，上传的产物也特意命名为 `MarvellAirPort-kext-nofirmware`。
+没有厂商镜像的构建机可以传 `--allow-fw-stub`，或设 `MV_ALLOW_FW_STUB=1`。它链进去
+的数组长度是 0：链接与符号检查照常通过，`firmwareImage()` 却返回 NULL，probe 一定会
+失败。这种产物只是用来验证源码还能编译，`scripts/check-kext.sh` 会打印
+`WARNING: … byte stub firmware`，`scripts/一键安装.command` 会直接拒绝安装它。
+
+CI 不把固件放进仓库（见 NOTICE），而是**在构建前下载**：kext 作业从 linux-firmware
+取 `mrvl/pcie8897_uapsta.bin`（该项目以 LICENCE.Marvell 分发这个二进制），并要求
+SHA-256 等于 `cf4f51f41bd7ef4d7fe65fb76b8a2a0897bc70a0742bc4aea13d93b03fffd03a`——
+即 `include/marvell/mv_fw.h` 里记录的那份 723,540 字节镜像，换一份就得重测记录布局。
+下载成功时产物名是 `MarvellAirPort-kext`（可加载的 kext）。下载失败，或下到的文件不是
+那份 723,540 字节的镜像时，回落到占位镜像，产物名变成
+`MarvellAirPort-kext-nofirmware`，日志里会有对应说明；大小对得上但哈希变了（上游重建过
+镜像）仍然会用，只是打一条 warning，提示必要时重测 `mv_fw.h` 的记录布局。想指向自己的
+镜像，就设仓库变量 `MV_FW_URL`（此时不校验哈希，只打印摘要和大小）。
 
 ### 4.2 构建
 

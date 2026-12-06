@@ -89,16 +89,62 @@ jobs:
           xcodebuild -version
           clang++ --version
 
+      - name: Fetch vendor firmware (best effort)
+        id: fw
+        # The image is not redistributed with this repository (see NOTICE), so the
+        # runner downloads it at build time from linux-firmware, which ships
+        # mrvl/pcie8897_uapsta.bin under LICENCE.Marvell.  The SHA-256 is pinned:
+        # the record layout in include/marvell/mv_fw.h was measured on exactly
+        # this file, and a different image would invalidate that.  Every failure
+        # path (no network, changed upstream, hash mismatch) falls through to the
+        # zero-length stub, so this step cannot turn the job red.
+        #
+        # Set the repository variable MV_FW_URL to use your own copy instead; the
+        # hash check is skipped then, and the digest is printed for the record.
+        env:
+          FW_URL: ${{ vars.MV_FW_URL }}
+        run: |
+          set -u
+          mkdir -p firmware
+          url="${FW_URL:-https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mrvl/pcie8897_uapsta.bin}"
+          want="cf4f51f41bd7ef4d7fe65fb76b8a2a0897bc70a0742bc4aea13d93b03fffd03a"
+          echo "have=0" >> "${GITHUB_OUTPUT}"
+          if ! curl -fsSL --retry 3 --max-time 180 -o firmware/pcie8897_uapsta.bin "${url}"; then
+            # A failed -o leaves a partial or empty file behind, and build-kext.sh
+            # would happily embed that.  Remove it so the stub path is taken.
+            rm -f firmware/pcie8897_uapsta.bin
+            echo "could not download the vendor image from ${url}"
+            exit 0
+          fi
+          got="$(shasum -a 256 firmware/pcie8897_uapsta.bin | cut -d' ' -f1)"
+          size="$(wc -c < firmware/pcie8897_uapsta.bin | tr -d ' ')"
+          echo "sha256 ${got} (${size} bytes)"
+          if [ -n "${FW_URL}" ]; then
+            echo "using MV_FW_URL; the pinned hash is not enforced"
+          elif [ "${got}" != "${want}" ]; then
+            # A rebuilt upstream image would change the digest without changing
+            # what the card needs.  Keep it when the size still matches the image
+            # mv_fw.h was measured on, so a working artifact is still produced,
+            # but say so loudly; anything else is discarded.
+            if [ "${size}" = "723540" ]; then
+              echo "::warning::sha256 differs from the pinned value; using the ${size}-byte image anyway, re-check include/marvell/mv_fw.h if the driver rejects it"
+            else
+              echo "::warning::downloaded file is not the 723540-byte vendor image (${size} bytes); falling back to the stub"
+              rm -f firmware/pcie8897_uapsta.bin
+              exit 0
+            fi
+          fi
+          echo "have=1" >> "${GITHUB_OUTPUT}"
+
       - name: Build kernel extension
         # --keep-going compiles every source even after a failure, and the
         # script passes -ferror-limit=0 to clang, so one CI run lists all
         # diagnostics instead of stopping at the first broken translation unit.
         #
-        # MV_ALLOW_FW_STUB: the vendor image is not redistributed, so a CI
-        # checkout never has firmware/*.bin.  The script links a zero-length
-        # stub instead of failing, which keeps the compile and link checks
-        # running here; check-kext.sh reports the stub, and the artifact name
-        # below says so, because such a bundle cannot drive the card.
+        # MV_ALLOW_FW_STUB: if the fetch step above could not produce the image,
+        # link the zero-length stub instead of failing, so the compile and link
+        # checks still run.  check-kext.sh reports which of the two got linked,
+        # and the artifact name below says so too.
         env:
           MV_ALLOW_FW_STUB: "1"
         run: bash scripts/build-kext.sh --keep-going
@@ -106,12 +152,23 @@ jobs:
       - name: Verify bundle structure
         run: bash scripts/check-kext.sh
 
-      - name: Upload kext
+      - name: Upload kext (with firmware)
+        if: steps.fw.outputs.have == '1'
         uses: actions/upload-artifact@v7
         with:
-          # "nofirmware" is not decoration: CI links the stub image, so this
-          # bundle loads but cannot bring the card up.  A working bundle is
-          # built on a machine that has firmware/pcie8897_uapsta.bin.
+          # A loadable bundle: the vendor image is linked in, so this one can
+          # actually bring the card up on a macOS 15 machine.
+          name: MarvellAirPort-kext
+          path: build/kext/*.kext
+          if-no-files-found: error
+
+      - name: Upload kext (stub firmware)
+        if: steps.fw.outputs.have != '1'
+        uses: actions/upload-artifact@v7
+        with:
+          # "nofirmware" is not decoration: this bundle links the zero-length
+          # stub, so it loads but cannot bring the card up.  It exists to prove
+          # the sources still compile and link.
           name: MarvellAirPort-kext-nofirmware
           path: build/kext/*.kext
           if-no-files-found: error

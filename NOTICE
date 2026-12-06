@@ -58,3 +58,9 @@ images. They are **not** included in this repository and are not covered by its
 licence. Users must obtain them under whatever terms Marvell/NXP or the device
 vendor provides. The driver treats them as opaque blobs and performs only
 structural validation (block chain consistency), not authentication.
+
+The CI kext job does not carry them either: it downloads
+`mrvl/pcie8897_uapsta.bin` from linux-firmware at build time (that project
+distributes the image under `LICENCE.Marvell`) and pins its SHA-256, so a
+kext artifact built by CI does contain the image. Building with
+`--allow-fw-stub` links a zero-length placeholder instead.

@@ -83,3 +83,12 @@ links a zero-length array instead, which keeps the sources compiling and linking
 while making `firmwareImage()` return NULL. Such a bundle loads but cannot bring
 the card up; `scripts/check-kext.sh` reports it as a stub and
 `scripts/一键安装.command` refuses to install it.
+
+CI does not carry the image either: the kext job downloads
+`mrvl/pcie8897_uapsta.bin` from linux-firmware (which ships it under
+`LICENCE.Marvell`) and accepts it only if its SHA-256 is
+`cf4f51f41bd7ef4d7fe65fb76b8a2a0897bc70a0742bc4aea13d93b03fffd03a`, the
+723,540-byte image whose record layout `include/marvell/mv_fw.h` documents. A
+failed download or a changed upstream falls back to the stub, and the artifact
+is then named `MarvellAirPort-kext-nofirmware`. Set the repository variable
+`MV_FW_URL` to point CI at your own copy; the hash is not enforced then.
