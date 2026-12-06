@@ -551,10 +551,18 @@ $ ls -d /System/Library/Extensions/IO80211*.kext
 identifier 不同（`com.apple.iokit.IO80211FamilyLegacy` / `com.apple.iokit.IO80211Family`），
 所以依赖名不能写死。
 
-脚本现在这样处理：枚举 `/System/Library/Extensions/IO80211*.kext`，读各自的
-`CFBundleIdentifier` 和 `CFBundleVersion`，按“老 id 优先”的顺序逐个试装；`kmutil` 报
-`which was not found` 就换下一个候选，并且每次都把 plist 里**其它** IO80211 家族的键删掉，
-避免上一次安装残留的旧依赖继续挡路。日志里会打出 `本机的 IO80211 候选: ...` 和
+脚本现在这样处理，不需要你先跑任何命令：
+
+1. 用 `find` 扫 `/System/Library/Extensions`、`/System/Library/DriverExtensions`、
+   `/Library/Extensions`（最多 4 层）下的 `IO80211*.kext`，**包括
+   `Contents/PlugIns` 里的插件**——15.x 上真正的实现常常是插件，而不是顶层那个 bundle；
+2. 读每个 bundle 的真实 `CFBundleIdentifier` / `CFBundleVersion`（不猜名字）；
+3. 用 `nm -gU` 查它的 `Contents/MacOS` 里有没有 `IO80211Interface10gMetaClassE`，
+   有就认定为“定义 IO80211Interface 的那一个”，日志打 `IO80211Interface 定义在: <路径>`；
+4. 先把这一个单独 `kmutil load` 一次（插件装不上就退回装载它所属的外层家族），
+   再把这一个的真实 id 写成依赖、其余 IO80211 键全部删掉，避免上次安装的残留挡路。
+
+日志里会打出 `本机的 IO80211 候选: ...`、`IO80211Interface 定义在: ...` 和
 `依赖 <id> (<version>)`，直接看就知道用了哪个。
 
 自己核对：
@@ -679,6 +687,46 @@ nm -u -m build/kext/MarvellAirPort.kext/Contents/MacOS/MarvellAirPort | grep -i 
 ```
 
 有输出就是还带弱引用，装上去一定还是这条错误。
+
+#### 7.5.4 `Cannot find symbol for metaclass … IO80211Interface10gMetaClassE`
+
+完整报错（15.8.3 实测）：
+
+```
+Error Domain=KMErrorDomain Code=31 "... Could not use 'org.marvellw8897.MarvellAirPort'
+because: Cannot find symbol for metaclass pointed to by
+'__ZN23MarvellAirPortInterface10superClassE'.  Expected symbol
+'__ZN16IO80211Interface10gMetaClassE' to be defined in another kext"
+```
+
+到这步说明**依赖已经全部解析通过**（kpi、IONetworkingFamily、IOPCIFamily、IO80211Family
+的版本都对上了），`_kmod_info` 和弱引用两关也过了。拒绝的原因是：本 kext 的
+`MarvellAirPortInterface : public IO80211Interface` 在二进制里留下一个“父类元类”指针，
+装载时必须在**本次内核集合**里找到 `IO80211Interface::gMetaClass` 的数据符号，而当前
+加载的 IO80211 家族没有提供它。
+
+注意报错只点名 `IO80211Interface`，不点名 `IO80211Controller`——说明家族本体是在的，
+缺的是这个类名本身。15.x 上 IO80211Family 被拆/迁移过：真正的二进制常常不在
+`/System/Library/Extensions/IO80211Family.kext/Contents/MacOS/`，而是放在启动内核集合里，
+或者只存在于 `IO80211FamilyLegacy.kext` 这样的另一个 bundle（含 `Contents/PlugIns`）。
+
+`scripts/一键安装.command` 与 `scripts/relax-and-install.sh` 会自己找：
+
+- 扫描上述目录（含 PlugIns）下所有 `IO80211*.kext`；
+- 用 `nm -gU` 找出哪个 bundle 的二进制导出了 `IO80211Interface10gMetaClassE`；
+- 先把它单独装载进集合，再把它的真实 `CFBundleIdentifier`/`CFBundleVersion` 写成依赖。
+
+日志里的判断依据：
+
+```
+IO80211Interface 定义在: /System/Library/Extensions/.../IO80211FamilyLegacy.kext (id=com.apple.iokit.IO80211FamilyLegacy)
+依赖 com.apple.iokit.IO80211FamilyLegacy (<版本>)
+```
+
+如果打出的是 `没有 kext 导出 IO80211Interface 的元类符号`，说明这台机器的 IO80211
+已经把接口层换成了 Skywalk 版（`IO80211InfraProtocol`，itlwm 的 AirportItlwm
+就是这么做的），继承 `IO80211Interface` 的写法在该系统上永远装不上，需要把
+`src/kext/MarvellAirPortInterface.*` 改成基于 `IO80211InfraProtocol` 的实现。
 
 ### 7.6 加载后没有 Wi-Fi 接口
 

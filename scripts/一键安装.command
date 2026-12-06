@@ -336,12 +336,16 @@ if [ -n "${MISSING}" ]; then
     note "用 kextlibs -xml \"${DEST}\" 查看本机真实的库名与版本。"
 fi
 
-# IO80211 家族：15.8.3 上 com.apple.iokit.IO80211FamilyLegacy 已经不存在，
-# 只剩 IO80211Family。不能写死，枚举本机真实存在的 IO80211* 库（老 id 优先），
-# 然后逐个试：kmutil 报 "which was not found" 就换下一个候选。
+# IO80211 家族在 15.x 上不再固定：IO80211Interface 这个类可能被挪进
+# IO80211Family.kext 的 Contents/PlugIns/ 里，也可能整个家族换了名字。
+# 所以不写死路径：扫本机的 IO80211*.kext（含插件），读每个 bundle 真实的
+# id 和版本，再用 nm 找出到底是谁导出了 IO80211Interface 的元类符号 ——
+# 我们的二进制要的正是这个符号，依赖里必须写它自己的 id。
 WIFI_CHOICES=""
+WIFI_PROVIDER=""
+
 add_wifi_choice() {   # $1 = bundle 路径
-    local id ver
+    local id ver exe bin cnt
     id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$1/Contents/Info.plist" 2>/dev/null || true)"
     ver="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$1/Contents/Info.plist" 2>/dev/null || true)"
     if [ -z "${id}" ] || [ -z "${ver}" ]; then return 0; fi
@@ -349,19 +353,41 @@ add_wifi_choice() {   # $1 = bundle 路径
         *" ${id}="*) return 0 ;;
     esac
     WIFI_CHOICES="${WIFI_CHOICES} ${id}=${ver}"
+    if [ -z "${WIFI_PROVIDER}" ] && have nm; then
+        exe="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$1/Contents/Info.plist" 2>/dev/null || true)"
+        if [ -z "${exe}" ]; then exe="$(basename "$1" .kext)"; fi
+        bin="$1/Contents/MacOS/${exe}"
+        if [ -f "${bin}" ]; then
+            # grep -c 读完整份输入：-q 会提前退出，让 nm 吃到 SIGPIPE，pipefail 下整个判断变假。
+            cnt="$(nm -gU "${bin}" 2>/dev/null | grep -c "IO80211Interface10gMetaClassE" || true)"
+            if [ "${cnt:-0}" -gt 0 ]; then WIFI_PROVIDER="$1"; fi
+        fi
+    fi
 }
 
-for k in /System/Library/Extensions/IO80211FamilyLegacy.kext \
-         /System/Library/Extensions/IO80211Family.kext; do
-    if [ -d "${k}" ]; then add_wifi_choice "${k}"; fi
+WIFI_KEXTS="$( { find /System/Library/Extensions /System/Library/DriverExtensions /Library/Extensions \
+                   -maxdepth 4 -name 'IO80211*.kext' -type d 2>/dev/null || true; } | sort )"
+# 老 id 优先：名字里带 Legacy 的先来。
+for k in ${WIFI_KEXTS}; do
+    case "${k}" in
+        *IO80211FamilyLegacy*) add_wifi_choice "${k}" ;;
+    esac
 done
-for k in /System/Library/Extensions/IO80211*.kext; do
-    if [ -d "${k}" ]; then add_wifi_choice "${k}"; fi
+for k in ${WIFI_KEXTS}; do
+    add_wifi_choice "${k}"
 done
 if [ -z "${WIFI_CHOICES}" ]; then
     warn "本机没有任何 IO80211* 依赖库，WLAN 驱动不可能加载。"
 else
     note "本机的 IO80211 候选:${WIFI_CHOICES}"
+fi
+
+PROVIDER_ID=""
+if [ -n "${WIFI_PROVIDER}" ]; then
+    PROVIDER_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${WIFI_PROVIDER}/Contents/Info.plist" 2>/dev/null || true)"
+    note "IO80211Interface 定义在: ${WIFI_PROVIDER} (id=${PROVIDER_ID})"
+else
+    warn "没有 kext 导出 IO80211Interface 的元类符号；15.x 上它可能已被 Skywalk 版接口取代。"
 fi
 
 WIFI_IDS=""
@@ -379,7 +405,40 @@ set_wifi_dep() {   # $1=id $2=ver，先删掉其它 IO80211 家族的键再加�
 
 say "尝试加载"
 LOAD_OK=0
-if [ -n "${WIFI_CHOICES}" ]; then APPLY_LIST="${WIFI_CHOICES}"; else APPLY_LIST="=none"; fi
+
+# 先把提供者单独装载一次：它若在 IO80211Family.kext 的 PlugIns 里，插件通常
+# 不能单独装载，那就退而装载它所属的家族，让符号先进内核集合。
+if [ -n "${WIFI_PROVIDER}" ] && have kmutil; then
+    note "先装载 ${WIFI_PROVIDER}"
+    if kmutil load -p "${WIFI_PROVIDER}" >"${LOG_DIR}/provider.log" 2>&1; then
+        note "提供者已装载"
+    else
+        OUTER="${WIFI_PROVIDER%%/Contents/PlugIns/*}"
+        if [ "${OUTER}" != "${WIFI_PROVIDER}" ]; then
+            note "它是 ${OUTER} 的插件，插件不能单独装载，改试外层家族"
+            if kmutil load -p "${OUTER}" >"${LOG_DIR}/provider.log" 2>&1; then
+                note "外层家族已装载"
+            else
+                note "外层家族也没能装载，继续按依赖试一次"
+            fi
+        else
+            note "提供者没能单独装载，继续按依赖试一次"
+        fi
+    fi
+fi
+
+# 提供者排在候选列表最前面。
+FIRST_PAIR=""
+if [ -n "${PROVIDER_ID}" ]; then
+    for pair in ${WIFI_CHOICES}; do
+        if [ "${pair%%=*}" = "${PROVIDER_ID}" ]; then FIRST_PAIR="${pair}"; fi
+    done
+fi
+APPLY_LIST="${FIRST_PAIR}"
+for pair in ${WIFI_CHOICES}; do
+    if [ "${pair}" != "${FIRST_PAIR}" ]; then APPLY_LIST="${APPLY_LIST} ${pair}"; fi
+done
+if [ -z "${APPLY_LIST}" ]; then APPLY_LIST="=none"; fi
 for pair in ${APPLY_LIST}; do
     WID="${pair%%=*}"
     WVER="${pair#*=}"

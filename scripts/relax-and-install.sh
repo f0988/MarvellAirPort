@@ -647,14 +647,18 @@ if [ -n "${MISSING}" ]; then
     note "run kextlibs -xml \"${DEST}\" for the real identifiers and versions."
 fi
 
-# The IO80211 family is not stable across releases: 15.8.3 still has
-# IO80211Family.kext but no longer ships IO80211FamilyLegacy.kext, so the
-# identifier cannot be hard-coded. Enumerate the IO80211* bundles this machine
-# actually has (legacy id first) and try them one by one: when kmutil reports
-# "which was not found" the next candidate is tried.
+# The IO80211 family moves around between releases: on 15.x IO80211Interface
+# can live in a plugin inside IO80211Family.kext/Contents/PlugIns, and the
+# bundle identifier is not something to hard-code. Scan every IO80211*.kext on
+# this machine (plugins included), read each bundle's real id and version, and
+# use nm to find which one actually exports the IO80211Interface metaclass --
+# the symbol this kext's binary references, so the dependency has to name that
+# bundle's own id.
 WIFI_CHOICES=""
+WIFI_PROVIDER=""
+
 add_wifi_choice() {   # $1 = bundle path
-    local id ver
+    local id ver exe bin cnt
     id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$1/Contents/Info.plist" 2>/dev/null || true)"
     ver="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$1/Contents/Info.plist" 2>/dev/null || true)"
     if [ -z "${id}" ] || [ -z "${ver}" ]; then return 0; fi
@@ -662,19 +666,41 @@ add_wifi_choice() {   # $1 = bundle path
         *" ${id}="*) return 0 ;;
     esac
     WIFI_CHOICES="${WIFI_CHOICES} ${id}=${ver}"
+    if [ -z "${WIFI_PROVIDER}" ] && have nm; then
+        exe="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$1/Contents/Info.plist" 2>/dev/null || true)"
+        if [ -z "${exe}" ]; then exe="$(basename "$1" .kext)"; fi
+        bin="$1/Contents/MacOS/${exe}"
+        if [ -f "${bin}" ]; then
+            # grep -c 读完整份输入：-q 会提前退出，让 nm 吃到 SIGPIPE，pipefail 下整个判断变假。
+            cnt="$(nm -gU "${bin}" 2>/dev/null | grep -c "IO80211Interface10gMetaClassE" || true)"
+            if [ "${cnt:-0}" -gt 0 ]; then WIFI_PROVIDER="$1"; fi
+        fi
+    fi
 }
 
-for k in /System/Library/Extensions/IO80211FamilyLegacy.kext \
-         /System/Library/Extensions/IO80211Family.kext; do
-    if [ -d "${k}" ]; then add_wifi_choice "${k}"; fi
+WIFI_KEXTS="$( { find /System/Library/Extensions /System/Library/DriverExtensions /Library/Extensions \
+                   -maxdepth 4 -name 'IO80211*.kext' -type d 2>/dev/null || true; } | sort )"
+# legacy ids first
+for k in ${WIFI_KEXTS}; do
+    case "${k}" in
+        *IO80211FamilyLegacy*) add_wifi_choice "${k}" ;;
+    esac
 done
-for k in /System/Library/Extensions/IO80211*.kext; do
-    if [ -d "${k}" ]; then add_wifi_choice "${k}"; fi
+for k in ${WIFI_KEXTS}; do
+    add_wifi_choice "${k}"
 done
 if [ -z "${WIFI_CHOICES}" ]; then
     warn "no IO80211* library on this machine: the WLAN driver cannot load."
 else
     note "IO80211 candidates here:${WIFI_CHOICES}"
+fi
+
+PROVIDER_ID=""
+if [ -n "${WIFI_PROVIDER}" ]; then
+    PROVIDER_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${WIFI_PROVIDER}/Contents/Info.plist" 2>/dev/null || true)"
+    note "IO80211Interface is defined in: ${WIFI_PROVIDER} (id=${PROVIDER_ID})"
+else
+    warn "no kext exports the IO80211Interface metaclass; on 15.x the Skywalk interface may have replaced it."
 fi
 
 WIFI_IDS=""
@@ -692,7 +718,42 @@ set_wifi_dep() {   # $1=id $2=ver; drop the other IO80211 keys, then write this 
 
 say "loading"
 LOAD_RC=0
-if [ -n "${WIFI_CHOICES}" ]; then APPLY_LIST="${WIFI_CHOICES}"; else APPLY_LIST="=none"; fi
+
+# Load the provider once on its own first: if it is a plugin inside
+# IO80211Family.kext, plugins generally cannot be loaded directly, so fall back
+# to loading the family that owns it and get the symbols into the collection
+# that way.
+if [ -n "${WIFI_PROVIDER}" ] && have kmutil; then
+    note "loading ${WIFI_PROVIDER} first"
+    if kmutil load -p "${WIFI_PROVIDER}" >"${LOG_DIR}/provider.log" 2>&1; then
+        note "provider loaded"
+    else
+        OUTER="${WIFI_PROVIDER%%/Contents/PlugIns/*}"
+        if [ "${OUTER}" != "${WIFI_PROVIDER}" ]; then
+            note "it is a plugin of ${OUTER}; plugins cannot be loaded alone, trying the family instead"
+            if kmutil load -p "${OUTER}" >"${LOG_DIR}/provider.log" 2>&1; then
+                note "family loaded"
+            else
+                note "family did not load either; continuing with the dependency attempt"
+            fi
+        else
+            note "provider did not load alone; continuing with the dependency attempt"
+        fi
+    fi
+fi
+
+# The provider goes first in the candidate list.
+FIRST_PAIR=""
+if [ -n "${PROVIDER_ID}" ]; then
+    for pair in ${WIFI_CHOICES}; do
+        if [ "${pair%%=*}" = "${PROVIDER_ID}" ]; then FIRST_PAIR="${pair}"; fi
+    done
+fi
+APPLY_LIST="${FIRST_PAIR}"
+for pair in ${WIFI_CHOICES}; do
+    if [ "${pair}" != "${FIRST_PAIR}" ]; then APPLY_LIST="${APPLY_LIST} ${pair}"; fi
+done
+if [ -z "${APPLY_LIST}" ]; then APPLY_LIST="=none"; fi
 for pair in ${APPLY_LIST}; do
     WID="${pair%%=*}"
     WVER="${pair#*=}"
