@@ -172,3 +172,46 @@ jobs:
           name: MarvellAirPort-kext-nofirmware
           path: build/kext/*.kext
           if-no-files-found: error
+
+  link-check:
+    name: kernel-collection link check (x86_64)
+    needs: kext
+    # The failures this project spent longest on -- an undefined parent metaclass
+    # symbol, and a subclass vtable one entry short of its superclass -- are
+    # raised by the kernel collection *linker*, not by the compiler and not by
+    # kextlibs.  kmutil create builds a throwaway collection, which runs that
+    # linker over the freshly built bundle without installing or loading
+    # anything.
+    #
+    # This is not an install test: a hosted runner is a VM with SIP on and full
+    # boot security, so it cannot load a third-party kext (and has no nested
+    # virtualization to boot an OpenCore VM in either).  When a host refuses to
+    # create a collection, scripts/ci-link-check.sh reports "skipped" and exits
+    # 0; only a real rejection by the linker turns this job red.
+    #
+    # macos-15-intel is deliberate: the bundle is x86_64, and the collection
+    # linker refuses a bundle whose architecture the collection cannot hold.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Collect the built bundle
+        uses: actions/download-artifact@v7
+        with:
+          # Exactly one of the two names exists, depending on whether the
+          # firmware fetch succeeded; the pattern picks whichever it is.
+          pattern: MarvellAirPort-kext*
+          path: artifact
+          merge-multiple: true
+
+      - name: Link check
+        run: |
+          set -euo pipefail
+          bundle="$(find artifact -maxdepth 2 -name '*.kext' -type d | sort | head -n 1)"
+          if [ -z "${bundle}" ]; then
+            echo "no .kext in the artifacts"
+            exit 1
+          fi
+          echo "checking ${bundle}"
+          bash scripts/ci-link-check.sh "${bundle}"
+

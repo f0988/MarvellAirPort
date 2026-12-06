@@ -785,6 +785,28 @@ panic 常见于 BAR2 映射失败或 NULL work loop；驱动在日志里通常�
 不要因此认为驱动仍在工作。以 `kmutil showloaded` 和驱动日志为准；接口对象可能
 比 kext 活得更久。
 
+### 7.9 CI 里能验证到哪一步
+
+GitHub 托管的 macOS runner 是虚拟机，SIP 开着、完整安全启动，关不掉（要进
+recovery 改 boot 策略），也没有嵌套虚拟化，所以起不了自己的 OpenCore 虚拟机。
+结论：**在托管 CI 上无法真正 `kmutil load` 这个 kext，也就没有“安装测试”**。
+（runner 上没有 88W8897 只是“跑不了网”的原因，不是不能装载的原因。）
+
+能做的、而且正好是这几轮踩坑的那一层：用 `kmutil create` 建一个一次性的内核集合。
+元类符号（`Cannot find symbol ... gMetaClassE`）和 vtable 长度（`Malformed vtable.
+Super class ... 463 entries vs subclass ... 457 entries`）都是内核集合**链接器**报的，
+不是编译器、也不是 `kextlibs` 报的，`kmutil create` 跑的就是这个链接器。
+
+CI 里的 `link-check` 作业（`macos-15-intel`，与 x86_64 产物同架构）解析
+`scripts/ci-link-check.sh` 并跑它：宿主建不了集合时脚本打印 skipped 并 `exit 0`；
+只有 kmutil 真的拒绝这个 bundle（上面那几类错误）时作业才红。换了 runner 标签不可用的
+仓库，删掉这个作业即可，其余作业不受影响。
+
+真正的安装测试只能在这台 MacBook 上做：给它装一个 self-hosted runner（SIP 已经关了），
+在 workflow 里 `workflow_dispatch` 手动触发，跑 `scripts/一键安装.command --force`、
+`kmutil load -p`，再用 `ioreg` 断言 kext 已加载。本仓库没有这一步，因为托管 runner
+做不到，而不是因为忘了写。
+
 ---
 
 ## 8. 最短命令清单
