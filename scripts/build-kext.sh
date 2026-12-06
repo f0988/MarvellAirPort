@@ -40,6 +40,16 @@ if [ ! -f "${PLIST_SRC}" ]; then
     exit 1
 fi
 
+# kmod_info carries the module version, which must be the same string as
+# CFBundleVersion: kmutil showloaded prints both, and a kext whose module
+# version disagrees with its bundle looks like a stale install.  Read it from
+# the plist instead of keeping a second copy in src/kext/kmod_info.c.
+KEXT_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${PLIST_SRC}" 2>/dev/null || true)"
+if [ -z "${KEXT_VERSION}" ]; then
+    echo "error: ${PLIST_SRC} has no CFBundleVersion; kmod_info would claim an empty version." >&2
+    exit 1
+fi
+
 # Kernel IOKit classes (IOCommandGate, IOService, IOPCIDevice, ...) and the BSD
 # KPI headers (<sys/kpi_mbuf.h>, <kern/clock.h>) are not on the default search
 # path: they ship in Kernel.framework, never in the user-space IOKit.framework.
@@ -59,6 +69,7 @@ for candidate in "${KERNEL_CANDIDATES[@]}"; do
         break
     fi
 done
+KDK_ROOT=""
 if [ -z "${KERNEL_FRAMEWORK}" ]; then
     KDK_ROOT="$(ls -d /Library/Developer/KDKs/KDK_*.kdk 2>/dev/null | sort -V | tail -n 1 || true)"
     if [ -n "${KDK_ROOT}" ] && [ -d "${KDK_ROOT}/System/Library/Frameworks/Kernel.framework/Headers/IOKit" ]; then
@@ -71,6 +82,19 @@ if [ -z "${KERNEL_FRAMEWORK}" ]; then
     echo "       install a Kernel Debug Kit, or select an Xcode whose SDK ships them." >&2
     exit 1
 fi
+
+# The final link needs the three kext runtime libraries: libkmod/libkmodc++
+# provide the _start/_stop trampolines kmod_info points at and the C++ runtime
+# the kernel dialect expects, libcc_kext the freestanding memcpy/strcmp the
+# compiled core calls.  Xcode links them for a kernel-extension target; a link
+# written by hand has to ask for them by name.
+KEXT_LIBDIR=""
+for dir in "${SDKROOT}/usr/lib" "${KDK_ROOT}/usr/lib" /usr/lib; do
+    if [ -n "${dir}" ] && { [ -e "${dir}/libkmod.a" ] || [ -e "${dir}/libkmod.tbd" ]; }; then
+        KEXT_LIBDIR="${dir}"
+        break
+    fi
+done
 
 # Cheapest checks first: a misspelled core symbol or a wrong argument count costs
 # a full SDK compile to find otherwise, and the checker runs in a second.
@@ -99,6 +123,13 @@ CPPFLAGS=(
 if [ -n "${SDKROOT}" ]; then
     CPPFLAGS+=(-isysroot "${SDKROOT}")
 fi
+# kmod_info's version string, quoted twice on purpose: the shell strips one
+# pair, so clang receives -DMV_KEXT_VERSION="0.7.0" with the quotes intact.
+CPPFLAGS+=(-DMV_KEXT_VERSION="\"${KEXT_VERSION}\"")
+if [ -z "${KEXT_LIBDIR}" ]; then
+    CPPFLAGS+=(-DMV_KMOD_NO_LIBKMOD)
+    echo "warning: no libkmod under ${SDKROOT}/usr/lib; kmod_info will use null entry points" >&2
+fi
 # The bundle is an Intel kext (the 8897 shipped in x86_64 Macs) and the linker
 # below asks for x86_64, so the objects must be built for that slice as well.
 # On an Apple silicon runner clang would otherwise default to arm64.
@@ -115,9 +146,11 @@ CXXFLAGS=(-std=c++17 -arch x86_64 -fapple-kext -fno-exceptions -fno-rtti -fno-th
           -ferror-limit=0)
 
 SRCS_C=("${ROOT}"/src/core/*.c "${ROOT}"/src/crypto/*.c)
-# Optional generated firmware blob (src/kext/mv_fw_blob.c).  It is a .c file,
-# so the C++ glob below would miss it; without it the weak_import symbols in
-# the controller stay unresolved and start() refuses to run.
+# Every .c in src/kext: the optional generated firmware blob (mv_fw_blob.c) and
+# kmod_info.c, which supplies the module symbol the kernel collection requires.
+# They are C, so the C++ glob below would miss them; without the blob the
+# weak_import symbols in the controller stay unresolved and start() refuses to
+# run, and without kmod_info kmutil rejects the bundle (Code=31).
 SRCS_KEXT_C=()
 for src in "${ROOT}"/src/kext/*.c; do
     if [ -e "${src}" ]; then
@@ -146,7 +179,7 @@ for src in "${SRCS_C[@]}"; do
 done
 
 if [ "${#SRCS_KEXT_C[@]}" -gt 0 ]; then
-    echo "== compiling embedded firmware blob"
+    echo "== compiling kext C sources (firmware blob, kmod_info)"
     for src in "${SRCS_KEXT_C[@]}"; do
         obj="${OBJ}/$(basename "${src%.c}").o"
         [ "${VERBOSE}" = 1 ] && echo "   clang ${src}"
@@ -177,10 +210,24 @@ if [ "${COMPILE_FAILED}" = 1 ]; then
 fi
 
 echo "== linking ${NAME}.kext"
-# -r -kext produces the MH_KEXT_BUNDLE object the kernel loader expects while
-# leaving kernel symbols undefined, which is normal for a kext: they are bound
-# at load time.  Resolving them here would require the private KPI libs.
-ld -r -kext -arch x86_64 -o "${BUNDLE}/Contents/MacOS/${NAME}" "${OBJS[@]}"
+# A kext must be a fully linked MH_KEXT_BUNDLE carrying a _kmod_info symbol;
+# anything else is rejected when the kernel collection is built:
+#   KMErrorDomain Code=31 "... kexts must have a _kmod_info symbol"
+# ld -r only relocates the objects and produces neither a finished bundle nor
+# that symbol, so the link below does what an Xcode kernel-extension target
+# does: -kext output format, kernel symbols left undefined (they are bound at
+# load time -- resolving them here would need Apple's private KPI libraries),
+# the kext runtime libraries linked explicitly because -nostdlib drops the
+# defaults, and -export_dynamic so the symbol table the collection linker reads
+# survives.
+if [ -n "${KEXT_LIBDIR}" ]; then
+    clang++ -arch x86_64 -mkernel -nostdlib -Xlinker -kext -Xlinker -export_dynamic \
+        -o "${BUNDLE}/Contents/MacOS/${NAME}" "${OBJS[@]}" \
+        -L"${KEXT_LIBDIR}" -lkmodc++ -lkmod -lcc_kext
+else
+    clang++ -arch x86_64 -mkernel -nostdlib -Xlinker -kext -Xlinker -export_dynamic \
+        -o "${BUNDLE}/Contents/MacOS/${NAME}" "${OBJS[@]}"
+fi
 
 cp "${PLIST_SRC}" "${BUNDLE}/Contents/Info.plist"
 plutil -lint "${BUNDLE}/Contents/Info.plist" >/dev/null

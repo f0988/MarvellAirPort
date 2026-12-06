@@ -163,11 +163,24 @@ bash scripts/build-kext.sh   # on macOS only
 bash scripts/check-kext.sh   # structural checks on the built bundle
 ```
 
-`build-kext.sh` compiles `src/core/*.c` + `src/crypto/*.c` + `src/kext/*.cpp`
-with `clang -mkernel`, links with `ld -r -kext`, and copies + `plutil -lint`s the
-`Info.plist`. It refuses to run anywhere but macOS ("a kernel extension can only
-be built on macOS"), which is why nothing in this directory has been through a
-compiler here — see [Status](#status-what-is-verified-and-what-is-not).
+`build-kext.sh` compiles `src/core/*.c` + `src/crypto/*.c` + `src/kext/*.c` +
+`src/kext/*.cpp` with `clang -mkernel`, links them the way an Xcode
+kernel-extension target links (`clang++ -nostdlib -Xlinker -kext -Xlinker
+-export_dynamic … -lkmodc++ -lkmod -lcc_kext`, kernel symbols left undefined),
+and copies + `plutil -lint`s the `Info.plist`. It refuses to run anywhere but
+macOS ("a kernel extension can only be built on macOS"), which is why nothing in
+this directory has been through a compiler here — see
+[Status](#status-what-is-verified-and-what-is-not).
+
+The link is not `ld -r`: a kext must be a finished `MH_KEXT_BUNDLE` that
+exports `_kmod_info`, and `kmutil` rejects one without that symbol
+(`KMErrorDomain 31`, "kexts must have a _kmod_info symbol"). `src/kext/kmod_info.c`
+supplies it — Xcode's kext target generates the equivalent file — and takes its
+version string from `Info.plist`'s `CFBundleVersion` through
+`-DMV_KEXT_VERSION`, so the module version and the bundle version cannot
+disagree. An IOKit driver still needs no module entry point: the kext is matched
+through `IOKitPersonalities`, and `kmod_info`'s `_start`/`_stop` trampolines
+reach the null `_realmain`/`_antimain` that this file defines.
 
 Pass `--keep-going` to compile every translation unit even after a failure and
 report all diagnostics in one run; CI always does this. `--verbose` prints the
@@ -384,6 +397,13 @@ resolve library" and the fix is the identifier, not the code.
   `link_lost`) are only ever issued from this file.
 * `Info.plist` parses as XML; its `IOClass` is `MarvellAirPort`, which is the
   class name in `MarvellAirPort.hpp` (the two are checked against each other).
+* `src/kext/kmod_info.c` declares the module symbol every kext must export, with
+  the bundle identifier `org.marvellw8897.MarvellAirPort` spelled as a token (as
+  `KMOD_EXPLICIT_DECL` requires) and the version taken from the plist at build
+  time. Its absence was the actual cause of
+  `KMErrorDomain Code=31 "kexts must have a _kmod_info symbol"`; the fix and the
+  way to check a built bundle are in
+  [`docs/GETTING-STARTED.zh-CN.md`](../../docs/GETTING-STARTED.zh-CN.md) §7.5.2.
 * The `apple80211_scan_result` offsets used by `fillScanResult()` are
   `static_assert`ed against `include/Airport/apple80211_var.h`:
   `asr_channel 0x04`, `asr_rssi 0x16`, `asr_beacon_int 0x18`, `asr_cap 0x1a`,

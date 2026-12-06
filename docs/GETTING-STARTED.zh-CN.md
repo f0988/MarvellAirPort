@@ -490,29 +490,122 @@ org.marvellw8897.MarvellAirPort v0.7.0 ...' names a dependency on
 'com.apple.kpi.iokit', but could not find version compatible with '1.0'."
 ```
 
-这是 `Info.plist` 里 `OSBundleLibraries` 的**版本号写法**问题，与 SIP、AMFI
-(`amfi_get_out_of_my_way=1`)、签名都无关——加载在依赖解析阶段就被拒绝了。
+这是 `Info.plist` 里 `OSBundleLibraries` 的**版本号**问题，与 SIP、AMFI
+(`amfi_get_out_of_my_way=1`)、ad-hoc 签名都无关——加载在依赖解析阶段就被拒绝了。
 
-事实：
+匹配规则不是“最低版本”，而是**区间**：写下的 required 版本必须落在被依赖库的
+`[OSBundleCompatibleVersion, CFBundleVersion]` 区间内（含端点）。由此可知：
 
-- `com.apple.kpi.*` 的版本号等于 Darwin 版本：macOS 15.x 上是 `24.0.0`。
-- 依赖匹配规则是“依赖项版本**等于**整个版本串”，或“依赖项**主版本号为 0**”
-  （`0.0` 表示任意版本）。`1.0` 两者都不满足，所以任何 `com.apple.kpi.*` 都解析失败。
+- `com.apple.kpi.*` 的下界是 Darwin 8.0。所以 `8.0.0` 在 10.4 到 15 之间都能用；
+  写 `1.0` 或 `0.0` **都低于下界**，会被拒——`0.0` 并不表示“任意版本”，
+  这是常见误解，改之前实测过两次：`1.0` 和 `0.0` 都被拒。
 - `com.apple.iokit.*`（IOPCIFamily、IONetworkingFamily、IO80211Family…）的版本
-  是各家自己的编号（如 `950`、`26.0.0`），`1.0` 同样不保证匹配。
+  是各家自己的编号，`1.0` 同样不保证落在区间内。
 
-修法：把 `com.apple.kpi.bsd / libkern / mach / iokit` 四项统一写成 `0.0`，
-不要写 `24.0.0`（换台系统版本不同的机器又得改）。`Info.plist` 已经按这个改好。
+修法（已经做进脚本）：`一键安装.command` 在安装时读运行中的系统，
+把 `com.apple.kpi.*` 写成 `$(uname -r)`（本机 Darwin 版本，正好是区间上界），
+把 `com.apple.iokit.*` 写成对应库已加载的 `CFBundleVersion`，然后重新签名。
+所以 plist 里不用写死版本号。
 
-改完之后如果换成 `can't resolve library ... IO80211FamilyLegacy`，说明的是
-另一件事：15.x 上这个 bundle 的 id 可能已不是 `IO80211FamilyLegacy`。用真实值确认：
+手工核对用：
 
 ```sh
-kmutil showloaded | grep -iE 'IO80211|IONetworking|IOPCI'
-ls -d /System/Library/Extensions/IO80211Family*.kext
+uname -r                                        # 本机 Darwin 版本
+kmutil showloaded | grep -E 'IO80211|IONetworking|IOPCI'
+kextlibs -xml /Library/Extensions/MarvellAirPort.kext   # 本机对这组符号给出的依赖清单
+```
+
+改完之后如果换成 `names a dependency on 'com.apple.iokit.IO80211FamilyLegacy', which was not found`，
+说明的是另一件事：这个库在你系统上不存在。**15.8.3 (24H241) 实测**：
+
+```
+$ ls -d /System/Library/Extensions/IO80211*.kext
+/System/Library/Extensions/IO80211Family.kext
+```
+
+也就是只剩下 `IO80211Family.kext`，`IO80211FamilyLegacy.kext` 已经没有了。两个 bundle 的
+identifier 不同（`com.apple.iokit.IO80211FamilyLegacy` / `com.apple.iokit.IO80211Family`），
+所以依赖名不能写死。
+
+脚本现在这样处理：枚举 `/System/Library/Extensions/IO80211*.kext`，读各自的
+`CFBundleIdentifier` 和 `CFBundleVersion`，按“老 id 优先”的顺序逐个试装；`kmutil` 报
+`which was not found` 就换下一个候选，并且每次都把 plist 里**其它** IO80211 家族的键删掉，
+避免上一次安装残留的旧依赖继续挡路。日志里会打出 `本机的 IO80211 候选: ...` 和
+`依赖 <id> (<version>)`，直接看就知道用了哪个。
+
+自己核对：
+
+```sh
+ls -d /System/Library/Extensions/IO80211*.kext
+/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" \
+    /System/Library/Extensions/IO80211Family.kext/Contents/Info.plist
+/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" \
+    /System/Library/Extensions/IO80211Family.kext/Contents/Info.plist
 ```
 
 `kextutil -v <bundle>` 会一次列出**全部**解析不了的依赖，比 `kmutil` 只报第一个有用。
+注意 `kextlibs` 必须用 `sudo` 跑：安装后的 bundle 是 `root:wheel` 且 `Info.plist` 权限 700，
+非 root 读不到，会误报 `has no Info.plist file`。
+
+#### 7.5.2 `kexts must have a _kmod_info symbol`
+
+完整报错形如：
+
+```
+Error Domain=KMErrorDomain Code=31 "Error occurred while building a collection:
+   1: One or more binaries has an error which prevented linking.  See other errors.
+   2: Could not use 'org.marvellw8897.MarvellAirPort' because: cannot be placed in
+      kernel collection because: kexts must have a _kmod_info symbol"
+```
+
+依赖这一关已经过了（日志里会先打出 `依赖 com.apple.iokit.IO80211Family (1200.13.1)`
+这样的行），被拒的是**二进制形态**：`_kmod_info` 是每个 kext 都必须导出的模块符号
+（`kmod_info_t`：bundle id、模块版本、入口函数指针）。IOKit 驱动类是通过
+`IOKitPersonalities` 匹配到设备的，不需要在 C++ 里写模块入口，所以源码里**很容易漏掉
+它**；漏了同样能链接成功，只有真正加载时才暴露。
+
+Xcode 的 kernel extension target 会自动生成这个文件。本项目由
+`src/kext/kmod_info.c` 提供，其中 `KMOD_EXPLICIT_DECL(org.marvellw8897.MarvellAirPort, …)`
+的版本串由 `scripts/build-kext.sh` 从 `Info.plist` 的 `CFBundleVersion` 读出来
+（`-DMV_KEXT_VERSION`），两份不会漂移。与此配套，链接步骤也必须是完整的 kext 链接：
+
+```sh
+clang++ -arch x86_64 -mkernel -nostdlib -Xlinker -kext -Xlinker -export_dynamic \
+    -o build/kext/MarvellAirPort.kext/Contents/MacOS/MarvellAirPort <objects> \
+    -lkmodc++ -lkmod -lcc_kext
+```
+
+只用 `ld -r -kext` 重定位不够：它不做这次的收尾链接，`_kmod_info` 也不会凭空出现。
+
+修法是在源码树里重新构建，再装新产物：
+
+```sh
+bash scripts/build-kext.sh --keep-going
+bash scripts/check-kext.sh            # 现在会检查 _kmod_info 存在、版本与 plist 一致
+bash scripts/一键安装.command          # 在源码目录里跑，用的是 build/kext/ 的产物
+```
+
+直接核对二进制：
+
+```sh
+nm build/kext/MarvellAirPort.kext/Contents/MacOS/MarvellAirPort | grep _kmod_info
+```
+
+安装包目录里那份 `MarvellAirPort.kext` 如果是旧构建产物，`一键安装.command` 现在
+会在改系统之前停下来说明原因（`kext 二进制缺少 _kmod_info`），而不是让 `kmutil`
+报 Code=31。
+
+装上 `_kmod_info` 之后，下一个可能拦路的是 `kextlibs` 的
+`621 symbols not found in any library kext`：那是未解析符号（大部分来自
+`IO80211Controller` 等 80211 私有接口）。真要定位某个符号，用：
+
+```sh
+sudo nm -gU /System/Library/Extensions/IO80211Family.kext/Contents/MacOS/IO80211Family \
+    | grep <符号名>
+```
+
+本机那份 `IO80211Family` 里确有该符号，问题就在 kext 自己的链接/依赖；没有，则是
+目标系统的 ABI 变了，属于另一类问题。
 
 ### 7.6 加载后没有 Wi-Fi 接口
 

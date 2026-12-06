@@ -151,7 +151,27 @@ KEXT_BID="$(plutil -extract CFBundleIdentifier raw "${KEXT}/Contents/Info.plist"
 if [ "${KEXT_BID}" != "${WANT_ID}" ]; then
     die "Bundle ID 不匹配：实际 '${KEXT_BID}'，预期 '${WANT_ID}'。"
 fi
+# kmutil 只接受带 _kmod_info 符号的二进制；缺了会在建内核集合时被拒：
+#   KMErrorDomain Code=31 "kexts must have a _kmod_info symbol"
+# 这个符号由 src/kext/kmod_info.c 提供，所以缺它说明手上是旧构建产物。
+# 装上去必然得到同一份报错，不如在改动系统之前就说清楚。
+require_kmod_info() {   # $1 = bundle 路径
+    local bin="$1/Contents/MacOS/${NAME}"
+    [ -f "${bin}" ] || return 0
+    have nm || return 0
+    if nm "${bin}" 2>/dev/null | grep -q ' _kmod_info$'; then
+        return 0
+    fi
+    warn "${1} 里没有 _kmod_info 符号，装上去 kmutil 也会拒绝它。"
+    note "报错会是: kexts must have a _kmod_info symbol (KMErrorDomain Code=31)。"
+    note "这个符号由 src/kext/kmod_info.c 提供，请在源码树里重新构建:"
+    note "    bash scripts/build-kext.sh --keep-going"
+    note "构建产物在 build/kext/${NAME}.kext；让安装脚本用它，或在源码目录里直接跑本脚本。"
+    return 1
+}
+
 say "找到: ${KEXT}"
+require_kmod_info "${KEXT}" || die "kext 二进制缺少 _kmod_info，未改动系统。"
 
 for tool in plutil codesign ditto; do
     have "${tool}" || die "缺少系统工具: ${tool}"
@@ -220,20 +240,135 @@ chown -R root:wheel "${DEST}"
 chmod -R go-w "${DEST}"
 chmod 755 "${DEST}/Contents/MacOS/${NAME}"
 
+# ---------------------------------------------------------------------------
+# 依赖版本对齐
+#   规则是区间匹配：OSBundleLibraries 里写的版本必须落在依赖库的
+#   [OSBundleCompatibleVersion, CFBundleVersion] 区间内。com.apple.kpi.* 的下界
+#   是 Darwin 8.0，写 1.0 / 0.0 都在下界以下，于是报
+#   "could not find version compatible with '...'"(KMErrorDomain 71)——与 SIP、
+#   AMFI、签名都无关。这些值随系统版本变，所以按本机现算，不写死。
+# ---------------------------------------------------------------------------
+say "对齐依赖版本 (OSBundleLibraries)"
+PLIST="${DEST}/Contents/Info.plist"
+
+get_lib() { /usr/libexec/PlistBuddy -c "Print :OSBundleLibraries:$1" "${PLIST}" 2>/dev/null || true; }
+
+set_lib() {  # $1=id  $2=version
+    local id="$1" ver="$2" old
+    old="$(get_lib "${id}")"
+    [ "${old}" = "${ver}" ] && return 0
+    if [ -n "${old}" ]; then
+        /usr/libexec/PlistBuddy -c "Set :OSBundleLibraries:${id} ${ver}" "${PLIST}"
+    else
+        /usr/libexec/PlistBuddy -c "Add :OSBundleLibraries:${id} string ${ver}" "${PLIST}"
+    fi
+    note "${id}: ${old:-<无>} -> ${ver}"
+}
+
+loaded_ver() {  # $1=bundle id -> CFBundleVersion（已加载的优先，没加载就读磁盘上的 bundle）
+    local v="" short f
+    # pipefail 下 head 提前关管道会让 grep 收到 SIGPIPE，必须用 || true 兜住。
+    v="$(kmutil showloaded 2>/dev/null | grep -F " $1 " | head -n 1 | sed -n 's/.*(\([^)]*\)).*/\1/p' || true)"
+    if [ -z "${v}" ]; then
+        short="${1##*.}"     # com.apple.iokit.IOPCIFamily -> IOPCIFamily
+        for f in "/System/Library/Extensions/${short}.kext" \
+                 /System/Library/Extensions/*/Contents/PlugIns/"${short}".kext; do
+            if [ -d "${f}" ]; then
+                v="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${f}/Contents/Info.plist" 2>/dev/null || true)"
+                if [ -n "${v}" ]; then break; fi
+            fi
+        done
+    fi
+    printf '%s' "${v}"
+}
+
+DARWIN_VER="$(uname -r)"
+for kpi in com.apple.kpi.bsd com.apple.kpi.iokit com.apple.kpi.libkern com.apple.kpi.mach; do
+    set_lib "${kpi}" "${DARWIN_VER}"
+done
+
+MISSING=""
+for lib in com.apple.iokit.IONetworkingFamily com.apple.iokit.IOPCIFamily; do
+    v="$(loaded_ver "${lib}")"
+    if [ -n "${v}" ]; then set_lib "${lib}" "${v}"; else MISSING="${MISSING} ${lib}"; fi
+done
+
+if [ -n "${MISSING}" ]; then
+    warn "本机找不到这些依赖库，加载大概率仍会失败:${MISSING}"
+    note "用 kextlibs -xml \"${DEST}\" 查看本机真实的库名与版本。"
+fi
+
+# IO80211 家族：15.8.3 上 com.apple.iokit.IO80211FamilyLegacy 已经不存在，
+# 只剩 IO80211Family。不能写死，枚举本机真实存在的 IO80211* 库（老 id 优先），
+# 然后逐个试：kmutil 报 "which was not found" 就换下一个候选。
+WIFI_CHOICES=""
+add_wifi_choice() {   # $1 = bundle 路径
+    local id ver
+    id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$1/Contents/Info.plist" 2>/dev/null || true)"
+    ver="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$1/Contents/Info.plist" 2>/dev/null || true)"
+    if [ -z "${id}" ] || [ -z "${ver}" ]; then return 0; fi
+    case " ${WIFI_CHOICES} " in
+        *" ${id}="*) return 0 ;;
+    esac
+    WIFI_CHOICES="${WIFI_CHOICES} ${id}=${ver}"
+}
+
+for k in /System/Library/Extensions/IO80211FamilyLegacy.kext \
+         /System/Library/Extensions/IO80211Family.kext; do
+    if [ -d "${k}" ]; then add_wifi_choice "${k}"; fi
+done
+for k in /System/Library/Extensions/IO80211*.kext; do
+    if [ -d "${k}" ]; then add_wifi_choice "${k}"; fi
+done
+if [ -z "${WIFI_CHOICES}" ]; then
+    warn "本机没有任何 IO80211* 依赖库，WLAN 驱动不可能加载。"
+else
+    note "本机的 IO80211 候选:${WIFI_CHOICES}"
+fi
+
+WIFI_IDS=""
+for pair in ${WIFI_CHOICES}; do WIFI_IDS="${WIFI_IDS} ${pair%%=*}"; done
+
+set_wifi_dep() {   # $1=id $2=ver，先删掉其它 IO80211 家族的键再加这一个
+    local id
+    for id in com.apple.iokit.IO80211FamilyLegacy com.apple.iokit.IO80211Family ${WIFI_IDS}; do
+        if [ "${id}" != "$1" ]; then
+            /usr/libexec/PlistBuddy -c "Delete :OSBundleLibraries:${id}" "${PLIST}" 2>/dev/null || true
+        fi
+    done
+    set_lib "$1" "$2"
+}
+
 say "尝试加载"
 LOAD_OK=0
-if have kmutil; then
+if [ -n "${WIFI_CHOICES}" ]; then APPLY_LIST="${WIFI_CHOICES}"; else APPLY_LIST="=none"; fi
+for pair in ${APPLY_LIST}; do
+    WID="${pair%%=*}"
+    WVER="${pair#*=}"
+    if [ -n "${WID}" ]; then
+        note "依赖 ${WID} (${WVER})"
+        set_wifi_dep "${WID}" "${WVER}"
+    fi
+    plutil -lint "${PLIST}" >/dev/null || die "改写后的 Info.plist 不合法，停止安装。"
+    # plist 改过，签名必须重做，否则内核会因为 bundle 被改动而拒绝。
+    codesign --force --deep --sign - "${DEST}" >/dev/null 2>&1 || warn "改写 plist 后重新签名失败"
+    if ! have kmutil; then
+        kextutil -v "${DEST}" 2>&1 | tee "${LOG_DIR}/load.log" || true
+        break
+    fi
     # tee 的退出码永远是 0：管道会吞掉 kmutil 的退出码，加载被拒也会被当成成功。
-    # 先存日志再判退出码。
     if kmutil load -p "${DEST}" >"${LOG_DIR}/load.log" 2>&1; then
         LOAD_OK=1
-    else
-        LOAD_OK=0
+        cat "${LOG_DIR}/load.log"
+        break
     fi
     cat "${LOG_DIR}/load.log"
-else
-    kextutil -v "${DEST}" 2>&1 | tee "${LOG_DIR}/load.log" || true
-fi
+    if [ -n "${WID}" ] && grep -q "which was not found" "${LOG_DIR}/load.log"; then
+        note "${WID} 在本机不存在，换下一个候选。"
+        continue
+    fi
+    break
+done
 
 if have kmutil && kmutil showloaded 2>/dev/null | grep -qi "${NAME}"; then
     say "加载成功: ${KEXT_BID}"
@@ -245,6 +380,10 @@ else
     if have kextutil; then
         note "kextutil 依赖/诊断信息（它也会再尝试加载一次）:"
         kextutil -v "${DEST}" 2>&1 | sed 's/^/   /' || true
+    fi
+    if have kextlibs; then
+        note "本机对这组符号给出的依赖清单（含真实版本号）:"
+        kextlibs -xml "${DEST}" 2>&1 | sed 's/^/   /' || true
     fi
     note "本脚本没有修改 SIP/AMFI；若系统策略拒绝加载，需要由你自行在系统允许的配置下处理。"
     pause_if_terminal

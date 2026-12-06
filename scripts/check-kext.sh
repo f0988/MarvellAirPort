@@ -28,6 +28,21 @@ ID="$(plutil -extract CFBundleIdentifier raw "${BUNDLE}/Contents/Info.plist")"
 echo "   ${ID}"
 [ -n "${ID}" ] || fail "CFBundleIdentifier empty"
 
+echo "== kmod_info"
+# kmutil refuses to place a kext into a kernel collection without this symbol
+# (KMErrorDomain 31, "kexts must have a _kmod_info symbol").  It is declared in
+# src/kext/kmod_info.c, so a binary without it was linked from a build that did
+# not include that object -- typically an old bundle, or a link step that fell
+# back to ld -r.
+if ! nm "${BIN}" 2>/dev/null | grep -q ' _kmod_info$'; then
+    fail "no _kmod_info symbol in ${BIN#${BUNDLE}/}; kmutil would reject this bundle"
+fi
+KVER="$(plutil -extract CFBundleVersion raw "${BUNDLE}/Contents/Info.plist")"
+if ! strings "${BIN}" | grep -qx "${KVER}"; then
+    fail "CFBundleVersion ${KVER} does not appear in the binary; kmod_info was built with a different version"
+fi
+echo "   _kmod_info present, module version ${KVER}"
+
 echo "== personalities"
 python3 - "${BUNDLE}/Contents/Info.plist" <<'PY'
 import plistlib, sys

@@ -52,6 +52,14 @@
         </dict>
     </dict>
 
+    <!--
+        OSBundleLibraries 的版本号规则（不是“最低版本”，是区间）：
+        依赖方加载时会检查 required 是否落在被依赖库的
+        [OSBundleCompatibleVersion, CFBundleVersion] 区间内。
+        com.apple.kpi.* 的下界是 Darwin 8.0，所以写 8.0.0（或本机 uname -r）
+        可以；写 1.0 或 0.0 都低于下界，会被 KMErrorDomain 71 拒绝。
+        com.apple.iokit.* 各家版本不同，安装脚本会按运行中的系统改写这里。
+    -->
     <key>OSBundleLibraries</key>
     <dict>
         <!-- PRIVATE: IO80211Controller, IO80211Interface, IO80211WorkLoop -->
@@ -64,13 +72,13 @@
         <key>com.apple.iokit.IOPCIFamily</key>
         <string>1.0</string>
         <key>com.apple.kpi.bsd</key>
-        <string>0.0</string>
+        <string>8.0.0</string>
         <key>com.apple.kpi.iokit</key>
-        <string>0.0</string>
+        <string>8.0.0</string>
         <key>com.apple.kpi.libkern</key>
-        <string>0.0</string>
+        <string>8.0.0</string>
         <key>com.apple.kpi.mach</key>
-        <string>0.0</string>
+        <string>8.0.0</string>
     </dict>
 
     <key>OSBundleRequired</key>

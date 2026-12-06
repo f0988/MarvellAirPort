@@ -585,17 +585,149 @@ chown -R root:wheel "${DEST}"
 chmod -R go-w "${DEST}"
 chmod 755 "${DEST}/Contents/MacOS/${NAME}"
 
+# ---------------------------------------------------------------------------
+# dependency versions
+#   The rule is an interval match: the version written in OSBundleLibraries
+#   must fall inside the dependency's
+#   [OSBundleCompatibleVersion, CFBundleVersion] range. com.apple.kpi.* bottoms
+#   out at Darwin 8.0, so 1.0 and 0.0 are below it and the load dies with
+#   "could not find version compatible with '...'" (KMErrorDomain 71) -- nothing
+#   to do with SIP, AMFI or signing. These numbers move with the OS, so they are
+#   derived from the running system instead of being hard-coded.
+# ---------------------------------------------------------------------------
+say "syncing OSBundleLibraries"
+PLIST="${DEST}/Contents/Info.plist"
+
+get_lib() { /usr/libexec/PlistBuddy -c "Print :OSBundleLibraries:$1" "${PLIST}" 2>/dev/null || true; }
+
+set_lib() {  # $1=id  $2=version
+    local id="$1" ver="$2" old
+    old="$(get_lib "${id}")"
+    [ "${old}" = "${ver}" ] && return 0
+    if [ -n "${old}" ]; then
+        /usr/libexec/PlistBuddy -c "Set :OSBundleLibraries:${id} ${ver}" "${PLIST}"
+    else
+        /usr/libexec/PlistBuddy -c "Add :OSBundleLibraries:${id} string ${ver}" "${PLIST}"
+    fi
+    note "${id}: ${old:-<absent>} -> ${ver}"
+}
+
+loaded_ver() {  # $1=bundle id -> CFBundleVersion (loaded first, else the bundle on disk)
+    local v="" short f
+    # Under pipefail, head closing the pipe early can SIGPIPE grep; || true absorbs it.
+    v="$(kmutil showloaded 2>/dev/null | grep -F " $1 " | head -n 1 | sed -n 's/.*(\([^)]*\)).*/\1/p' || true)"
+    if [ -z "${v}" ]; then
+        short="${1##*.}"     # com.apple.iokit.IOPCIFamily -> IOPCIFamily
+        for f in "/System/Library/Extensions/${short}.kext" \
+                 /System/Library/Extensions/*/Contents/PlugIns/"${short}".kext; do
+            if [ -d "${f}" ]; then
+                v="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${f}/Contents/Info.plist" 2>/dev/null || true)"
+                if [ -n "${v}" ]; then break; fi
+            fi
+        done
+    fi
+    printf '%s' "${v}"
+}
+
+DARWIN_VER="$(uname -r)"
+for kpi in com.apple.kpi.bsd com.apple.kpi.iokit com.apple.kpi.libkern com.apple.kpi.mach; do
+    set_lib "${kpi}" "${DARWIN_VER}"
+done
+
+MISSING=""
+for lib in com.apple.iokit.IONetworkingFamily com.apple.iokit.IOPCIFamily; do
+    v="$(loaded_ver "${lib}")"
+    if [ -n "${v}" ]; then set_lib "${lib}" "${v}"; else MISSING="${MISSING} ${lib}"; fi
+done
+
+if [ -n "${MISSING}" ]; then
+    warn "these libraries do not exist on this machine, the load will likely fail:${MISSING}"
+    note "run kextlibs -xml \"${DEST}\" for the real identifiers and versions."
+fi
+
+# The IO80211 family is not stable across releases: 15.8.3 still has
+# IO80211Family.kext but no longer ships IO80211FamilyLegacy.kext, so the
+# identifier cannot be hard-coded. Enumerate the IO80211* bundles this machine
+# actually has (legacy id first) and try them one by one: when kmutil reports
+# "which was not found" the next candidate is tried.
+WIFI_CHOICES=""
+add_wifi_choice() {   # $1 = bundle path
+    local id ver
+    id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$1/Contents/Info.plist" 2>/dev/null || true)"
+    ver="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$1/Contents/Info.plist" 2>/dev/null || true)"
+    if [ -z "${id}" ] || [ -z "${ver}" ]; then return 0; fi
+    case " ${WIFI_CHOICES} " in
+        *" ${id}="*) return 0 ;;
+    esac
+    WIFI_CHOICES="${WIFI_CHOICES} ${id}=${ver}"
+}
+
+for k in /System/Library/Extensions/IO80211FamilyLegacy.kext \
+         /System/Library/Extensions/IO80211Family.kext; do
+    if [ -d "${k}" ]; then add_wifi_choice "${k}"; fi
+done
+for k in /System/Library/Extensions/IO80211*.kext; do
+    if [ -d "${k}" ]; then add_wifi_choice "${k}"; fi
+done
+if [ -z "${WIFI_CHOICES}" ]; then
+    warn "no IO80211* library on this machine: the WLAN driver cannot load."
+else
+    note "IO80211 candidates here:${WIFI_CHOICES}"
+fi
+
+WIFI_IDS=""
+for pair in ${WIFI_CHOICES}; do WIFI_IDS="${WIFI_IDS} ${pair%%=*}"; done
+
+set_wifi_dep() {   # $1=id $2=ver; drop the other IO80211 keys, then write this one
+    local id
+    for id in com.apple.iokit.IO80211FamilyLegacy com.apple.iokit.IO80211Family ${WIFI_IDS}; do
+        if [ "${id}" != "$1" ]; then
+            /usr/libexec/PlistBuddy -c "Delete :OSBundleLibraries:${id}" "${PLIST}" 2>/dev/null || true
+        fi
+    done
+    set_lib "$1" "$2"
+}
+
 say "loading"
-# tee always exits 0, so the pipeline cannot report kmutil's status on its own:
-# write the log first, then judge the exit status.
 LOAD_RC=0
-kmutil load -p "${DEST}" >"${LOG_DIR}/load.log" 2>&1 || LOAD_RC=$?
-cat "${LOG_DIR}/load.log"
+if [ -n "${WIFI_CHOICES}" ]; then APPLY_LIST="${WIFI_CHOICES}"; else APPLY_LIST="=none"; fi
+for pair in ${APPLY_LIST}; do
+    WID="${pair%%=*}"
+    WVER="${pair#*=}"
+    if [ -n "${WID}" ]; then
+        note "depending on ${WID} (${WVER})"
+        set_wifi_dep "${WID}" "${WVER}"
+    fi
+    plutil -lint "${PLIST}" >/dev/null || { printf 'error: rewritten Info.plist is invalid; stopping.\n' >&2; exit 1; }
+    # The plist changed, so the signature has to be redone or the kernel rejects the bundle.
+    codesign --force --deep --sign - "${DEST}" >/dev/null 2>&1 || warn "re-signing after the plist rewrite failed"
+    if ! have kmutil; then
+        kextutil -v "${DEST}" 2>&1 | tee "${LOG_DIR}/load.log" || true
+        break
+    fi
+    # tee always exits 0, so the log is written first and the exit status judged after.
+    if kmutil load -p "${DEST}" >"${LOG_DIR}/load.log" 2>&1; then
+        LOAD_RC=0
+        cat "${LOG_DIR}/load.log"
+        break
+    fi
+    LOAD_RC=1
+    cat "${LOG_DIR}/load.log"
+    if [ -n "${WID}" ] && grep -q "which was not found" "${LOG_DIR}/load.log"; then
+        note "${WID} is not on this machine; trying the next candidate."
+        continue
+    fi
+    break
+done
 if [ "${LOAD_RC}" != 0 ]; then
     warn "kmutil load -p was refused; the messages above are the diagnosis"
     if have kextutil; then
         note "kextutil diagnosis (this also attempts the load):"
         kextutil -v "${DEST}" 2>&1 | sed 's/^/   /' || true
+    fi
+    if have kextlibs; then
+        note "dependencies this machine reports for the binary (real versions):"
+        kextlibs -xml "${DEST}" 2>&1 | sed 's/^/   /' || true
     fi
 fi
 
