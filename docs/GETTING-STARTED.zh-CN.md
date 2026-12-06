@@ -244,8 +244,15 @@ PY
 ```
 
 `scripts/build-kext.sh` 会自动编译 `src/kext/*.c`，所以生成后不需要改脚本。
-**少了这个文件不能构建**：链接会报 `undefined symbol: _mv_fw_8897_bin`——这是有意的，
+**少了这个文件不能构建**：链接会报 `undefined symbol: _mv_fw_8897_bin`，这是有意的，
 因为弱引用版本虽然能链出来，却会在加载时被拒（§7.5.3）。
+
+没有厂商镜像的构建机（主要就是 CI）可以传 `--allow-fw-stub`，或设
+`MV_ALLOW_FW_STUB=1`。它链进去的数组长度是 0：链接与符号检查照常通过，
+`firmwareImage()` 却返回 NULL，probe 一定会失败。这种产物只是用来验证源码还能编译，
+`scripts/check-kext.sh` 会打印 `WARNING: … byte stub firmware`，
+`scripts/一键安装.command` 会直接拒绝安装它。`.github/workflows/build.yml` 的 kext
+作业就是这么跑的，上传的产物也特意命名为 `MarvellAirPort-kext-nofirmware`。
 
 ### 4.2 构建
 
@@ -256,7 +263,10 @@ bash scripts/build-kext.sh --keep-going
 常用参数：
 
 - `--keep-going`：某个文件失败后继续编译其他文件，最后一次报告所有错误；
-- `--verbose`：打印每个 `clang` / `clang++` 命令。
+- `--verbose`：打印每个 `clang` / `clang++` 命令；
+- `--allow-fw-stub`（或 `MV_ALLOW_FW_STUB=1`）：没有 `firmware/*.bin` 时也把链接
+  走完，链进去的是零长度占位镜像。产物能加载、驱动不起来，安装脚本会拒收，只用于
+  在没有厂商镜像的机器上验证源码还能编译（CI 就是这么用的）。
 
 成功时最后会看到：
 
@@ -648,7 +658,8 @@ OSKextSymbolIsResolved()."
 那样链出来的二进制永远装不上。现在的做法：
 
 - `src/kext/MarvellAirPort.cpp` 里 `mv_fw_8897_bin` / `mv_fw_8897_bin_len` 是普通强引用；
-- `scripts/build-kext.sh` 负责生成 `src/kext/mv_fw_blob.c`，缺固件镜像时直接报错；
+- `scripts/build-kext.sh` 负责生成 `src/kext/mv_fw_blob.c`，缺固件镜像时直接报错
+  （`--allow-fw-stub` 只给没有镜像的构建机用：数组长度为 0，能链接、装不上）；
 - `scripts/check-kext.sh` 会检查二进制里没有未定义的弱符号。
 
 自查（`-u` 只看未定义符号，`-m` 打印类型）：

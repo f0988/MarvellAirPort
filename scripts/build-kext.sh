@@ -6,7 +6,11 @@
 # portable core is built by CMake instead; here the same sources are compiled a
 # second time WITHOUT MV_HOST_TEST so the freestanding branch is what ships.
 #
-# Usage: ./scripts/build-kext.sh [--verbose] [--keep-going]
+# Usage: ./scripts/build-kext.sh [--verbose] [--keep-going] [--allow-fw-stub]
+#
+# --allow-fw-stub (or MV_ALLOW_FW_STUB=1) links a zero-length firmware stub when
+# firmware/*.bin is absent, so a checkout without the vendor image still compiles
+# and links.  CI uses it; the resulting bundle cannot drive the card.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -16,13 +20,15 @@ OBJ="${BUILD}/obj"
 NAME="MarvellAirPort"
 VERBOSE=0
 KEEP_GOING=0
+ALLOW_FW_STUB="${MV_ALLOW_FW_STUB:-0}"
 for arg in "$@"; do
     case "${arg}" in
         --verbose) VERBOSE=1 ;;
         --keep-going) KEEP_GOING=1 ;;
+        --allow-fw-stub) ALLOW_FW_STUB=1 ;;
         *)
             echo "error: unknown argument: ${arg}" >&2
-            echo "usage: $0 [--verbose] [--keep-going]" >&2
+            echo "usage: $0 [--verbose] [--keep-going] [--allow-fw-stub]" >&2
             exit 2
             ;;
     esac
@@ -117,7 +123,11 @@ for candidate in "${ROOT}/firmware/pcie8897_uapsta.bin" "${ROOT}/firmware/pcie88
         break
     fi
 done
-if [ -n "${FW_IMG}" ] && { [ ! -f "${FW_BLOB}" ] || [ "${FW_IMG}" -nt "${FW_BLOB}" ]; }; then
+# The stub marker is checked as well: a stub left behind by an earlier
+# --allow-fw-stub run keeps its old mtime, so a newer vendor image would not
+# replace it on timestamp alone and the build would silently ship an empty image.
+if [ -n "${FW_IMG}" ] && { [ ! -f "${FW_BLOB}" ] || [ "${FW_IMG}" -nt "${FW_BLOB}" ] \
+        || grep -q 'MV-FIRMWARE-STUB' "${FW_BLOB}"; }; then
     if ! command -v python3 >/dev/null 2>&1; then
         echo "error: src/kext/mv_fw_blob.c is missing or stale and python3 is" >&2
         echo "       not installed to generate it." >&2
@@ -138,11 +148,36 @@ with open(dst, "w") as f:
     f.write("const uint32_t mv_fw_8897_bin_len = %d;\n" % len(data))
 PYGEN
 fi
+# A checkout without the vendor image (CI, or a fresh clone) cannot link the
+# strong symbol, so --allow-fw-stub links an empty image instead: the build still
+# type-checks and links every source, the driver refuses to start at runtime
+# (mv_fw_8897_bin_len == 0), and the installer refuses to install a bundle whose
+# symbol is this small.  Without the flag the build stops here on purpose.
+if [ ! -f "${FW_BLOB}" ] && [ -z "${FW_IMG}" ] && [ "${ALLOW_FW_STUB}" = 1 ]; then
+    echo "warning: no firmware image under ${ROOT}/firmware; linking a zero-length stub" >&2
+    echo "         so the sources still compile and link.  The bundle cannot drive" >&2
+    echo "         the 8897, and scripts/一键安装.command will refuse to install it." >&2
+    cat > "${FW_BLOB}" <<'FWSTUB'
+/* Stub firmware image: this build had no firmware/*.bin.
+ * The kext links the image as a strong symbol, so the symbol must exist (a weak
+ * declaration is refused by kmutil: "Has weak references but does not test for
+ * them").  A zero length keeps the link satisfied while making the driver stop
+ * in firmwareImage(): the probe fails with a logged error instead of streaming
+ * a placeholder to the card.  scripts/一键安装.command refuses to install a
+ * bundle containing this stub. */
+#include <stdint.h>
+const uint8_t mv_fw_8897_bin[1] = { 0 };
+const uint32_t mv_fw_8897_bin_len = 0;
+const char mv_fw_stub_marker[] = "MV-FIRMWARE-STUB";
+FWSTUB
+fi
 if [ ! -f "${FW_BLOB}" ]; then
     echo "error: src/kext/mv_fw_blob.c is missing and no firmware image was found" >&2
     echo "       under ${ROOT}/firmware.  The kext links the image as a strong" >&2
     echo "       symbol, so it cannot be built without one: put pcie8897_uapsta.bin" >&2
     echo "       in ${ROOT}/firmware and rerun." >&2
+    echo "       (a build machine without the image can pass --allow-fw-stub to" >&2
+    echo "       link an empty stub and check that the sources still compile.)" >&2
     exit 1
 fi
 

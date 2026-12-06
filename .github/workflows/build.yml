@@ -93,6 +93,14 @@ jobs:
         # --keep-going compiles every source even after a failure, and the
         # script passes -ferror-limit=0 to clang, so one CI run lists all
         # diagnostics instead of stopping at the first broken translation unit.
+        #
+        # MV_ALLOW_FW_STUB: the vendor image is not redistributed, so a CI
+        # checkout never has firmware/*.bin.  The script links a zero-length
+        # stub instead of failing, which keeps the compile and link checks
+        # running here; check-kext.sh reports the stub, and the artifact name
+        # below says so, because such a bundle cannot drive the card.
+        env:
+          MV_ALLOW_FW_STUB: "1"
         run: bash scripts/build-kext.sh --keep-going
 
       - name: Verify bundle structure
@@ -101,6 +109,9 @@ jobs:
       - name: Upload kext
         uses: actions/upload-artifact@v7
         with:
-          name: MarvellAirPort-kext
+          # "nofirmware" is not decoration: CI links the stub image, so this
+          # bundle loads but cannot bring the card up.  A working bundle is
+          # built on a machine that has firmware/pcie8897_uapsta.bin.
+          name: MarvellAirPort-kext-nofirmware
           path: build/kext/*.kext
           if-no-files-found: error

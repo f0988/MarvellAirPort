@@ -74,3 +74,12 @@ is present, and reports that it was skipped when it is not.
 The driver fails its probe with a logged error and the interface never
 attaches. It does not fall back to a placeholder image and does not claim to
 be loaded.
+
+The kext links the image as a **strong** symbol (a weak declaration is refused
+by kmutil, see docs 7.5.3), so there is nothing to link without a file here. A
+machine that cannot have the vendor image, CI above all, passes
+`--allow-fw-stub` (or `MV_ALLOW_FW_STUB=1`) to `scripts/build-kext.sh`: that
+links a zero-length array instead, which keeps the sources compiling and linking
+while making `firmwareImage()` return NULL. Such a bundle loads but cannot bring
+the card up; `scripts/check-kext.sh` reports it as a stub and
+`scripts/一键安装.command` refuses to install it.

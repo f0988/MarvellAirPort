@@ -32,9 +32,10 @@ echo "   ${ID}"
 # grep exit as soon as it matches, nm then dies of SIGPIPE, and with pipefail
 # the pipeline reports failure even though the symbol was found.
 TMP="$(mktemp -t mv-kext-check)"
-trap 'rm -f "${TMP}" "${TMP}".sym "${TMP}".undef "${TMP}".str' EXIT
+trap 'rm -f "${TMP}" "${TMP}".sym "${TMP}".undef "${TMP}".str "${TMP}".size' EXIT
 nm "${BIN}" > "${TMP}.sym" 2>/dev/null || true
 nm -u -m "${BIN}" > "${TMP}.undef" 2>/dev/null || true
+nm -S "${BIN}" > "${TMP}.size" 2>/dev/null || true
 strings "${BIN}" > "${TMP}.str" 2>/dev/null || true
 
 echo "== kmod_info"
@@ -92,6 +93,32 @@ if grep -qi 'weak' "${TMP}.undef"; then
     fail "bundle has undefined weak symbols; kmutil would reject it (docs 7.5.3)"
 fi
 echo "   none"
+
+echo "== firmware image"
+# The image is a strong symbol, so the linker records its size in the symbol
+# table.  A build without the vendor blob (CI, via --allow-fw-stub) links a
+# 1-byte stub instead: that keeps the compile and link checks honest, but the
+# bundle cannot drive the 8897, so report it as a stub rather than let it pass
+# for a release artifact.
+FWSIZE="$(awk '$NF == "_mv_fw_8897_bin" { print $2; exit }' "${TMP}.size" || true)"
+case "${FWSIZE}" in *[!0-9a-fA-F]*) FWSIZE="" ;; esac
+if [ -z "${FWSIZE}" ]; then
+    # nm -S is the cheap way to the size.  If this nm does not print one, check
+    # the one thing the link really needs: the symbol must not be an import.
+    if grep -q ' _mv_fw_8897_bin$' "${TMP}.undef"; then
+        fail "the firmware image is an undefined import; it was not linked in"
+    fi
+    echo "   size unavailable from this nm; _mv_fw_8897_bin is linked in"
+else
+    FWLEN=$((16#${FWSIZE}))
+    if [ "${FWLEN}" -lt 1024 ]; then
+        echo "   WARNING: ${FWLEN} byte stub firmware, not a vendor image"
+        echo "            this bundle cannot drive the card; rebuild with"
+        echo "            firmware/pcie8897_uapsta.bin in place to get a real one"
+    else
+        echo "   ${FWLEN} bytes"
+    fi
+fi
 
 echo "== undefined symbols (bound at load time)"
 wc -l < "${TMP}.undef"

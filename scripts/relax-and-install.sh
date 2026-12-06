@@ -329,7 +329,8 @@ generate_firmware_blob() {
     if [ -f "${FW_BLOB}" ]; then
         # Regenerate only when the blob predates the image it was made from.
         for candidate in "${FW_DIR}/pcie8897_uapsta.bin" "${FW_DIR}/pcie8897_uapsta_a0.bin"; do
-            if [ -f "${candidate}" ] && [ "${candidate}" -nt "${FW_BLOB}" ]; then
+            if [ -f "${candidate}" ] && { [ "${candidate}" -nt "${FW_BLOB}" ] \
+                    || grep -q 'MV-FIRMWARE-STUB' "${FW_BLOB}"; }; then
                 src="${candidate}"
                 break
             fi

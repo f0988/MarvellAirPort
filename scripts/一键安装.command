@@ -96,6 +96,11 @@ find_kext() {
 
 blob_ok() {
     [ -f src/kext/mv_fw_blob.c ] || return 1
+    # 占位镜像（--allow-fw-stub 的产物）不算“已就绪”：它的时间戳可能比新放进来的
+    # 固件还新，光比时间会一直复用空镜像。
+    if grep -q 'MV-FIRMWARE-STUB' src/kext/mv_fw_blob.c; then
+        return 1
+    fi
     local img
     for img in firmware/pcie8897_uapsta.bin firmware/pcie8897_uapsta_a0.bin; do
         if [ -f "${img}" ] && [ "${img}" -nt src/kext/mv_fw_blob.c ]; then
@@ -159,7 +164,7 @@ fi
 #      "Has weak references but does not test for them"
 # 两种都必然装不上，所以在改动系统之前就拦下来说清楚。
 require_linkable() {   # $1 = bundle 路径
-    local bin="$1/Contents/MacOS/${NAME}" weak syms
+    local bin="$1/Contents/MacOS/${NAME}" weak syms fwsize fwlen
     [ -f "${bin}" ] || return 0
     have nm || return 0
     # 符号表先落盘再 grep：nm 输出很大，grep -q 一命中就退出会让 nm 吃到
@@ -167,26 +172,41 @@ require_linkable() {   # $1 = bundle 路径
     syms="$(mktemp -t mv-install-nm)"
     nm "${bin}" > "${syms}" 2>/dev/null || true
     nm -u -m "${bin}" > "${syms}.u" 2>/dev/null || true
+    nm -S "${bin}" > "${syms}.S" 2>/dev/null || true
     # 弱引用同样会被拒：Has weak references but does not test for them.
     weak="$(grep -i weak "${syms}.u" || true)"
     if [ -n "${weak}" ]; then
-        rm -f "${syms}" "${syms}.u"
+        rm -f "${syms}" "${syms}.u" "${syms}.S"
         warn "${1} 带未定义的弱符号，装上去 kmutil 会报 Has weak references…"
         printf '%s\n' "${weak}" | awk 'NR<=5 { print "      " $0 }'
         note "这通常说明固件 blob 没链进去：请重新构建（build-kext.sh 会生成它）。"
         return 1
     fi
-    if grep -q ' _kmod_info$' "${syms}"; then
-        rm -f "${syms}" "${syms}.u"
-        return 0
+    if ! grep -q ' _kmod_info$' "${syms}"; then
+        rm -f "${syms}" "${syms}.u" "${syms}.S"
+        warn "${1} 里没有 _kmod_info 符号，装上去 kmutil 也会拒绝它。"
+        note "报错会是: kexts must have a _kmod_info symbol (KMErrorDomain Code=31)。"
+        note "这个符号由 src/kext/kmod_info.c 提供，请在源码树里重新构建:"
+        note "    bash scripts/build-kext.sh --keep-going"
+        note "构建产物在 build/kext/${NAME}.kext；让安装脚本用它，或在源码目录里直接跑本脚本。"
+        return 1
     fi
-    rm -f "${syms}" "${syms}.u"
-    warn "${1} 里没有 _kmod_info 符号，装上去 kmutil 也会拒绝它。"
-    note "报错会是: kexts must have a _kmod_info symbol (KMErrorDomain Code=31)。"
-    note "这个符号由 src/kext/kmod_info.c 提供，请在源码树里重新构建:"
-    note "    bash scripts/build-kext.sh --keep-going"
-    note "构建产物在 build/kext/${NAME}.kext；让安装脚本用它，或在源码目录里直接跑本脚本。"
-    return 1
+    # 占位固件：构建机上没有 firmware/*.bin 时，--allow-fw-stub 会链进一个零长度
+    # 镜像。它能让链接和加载都通过，但 probe 必定失败，装上去只会让人以为驱动坏了。
+    fwsize="$(awk '$NF == "_mv_fw_8897_bin" { print $2; exit }' "${syms}.S" || true)"
+    rm -f "${syms}" "${syms}.u" "${syms}.S"
+    case "${fwsize}" in *[!0-9a-fA-F]*) fwsize="" ;; esac
+    if [ -n "${fwsize}" ]; then
+        fwlen=$((16#${fwsize}))
+        if [ "${fwlen}" -lt 1024 ]; then
+            warn "${1} 里的固件是占位镜像（${fwlen} 字节），不是厂商固件。"
+            note "它是构建机上没有 firmware/*.bin 时由 --allow-fw-stub 链进去的空镜像，"
+            note "能加载，但 probe 必定失败。请在放好固件的源码树里重新构建:"
+            note "    bash scripts/build-kext.sh --keep-going"
+            return 1
+        fi
+    fi
+    return 0
 }
 
 say "找到: ${KEXT}"
