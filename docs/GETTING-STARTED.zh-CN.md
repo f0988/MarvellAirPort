@@ -806,6 +806,43 @@ detachInterface/dataLinkLayerAttachComplete`。
 qualified 调用的非虚函数**需要在装载时绑定符号，15.x 上随时可能不导出。`scripts/check-kext.sh`
 的 `private family symbols` 段就是给这类符号留的闸门——再遇到新的，把符号名加进那段即可。
 
+### 7.5.8 `Code=27 not approved to load`（策略层，不是二进制层）
+
+完整报错（15.8.3 实测）：
+
+```
+Error Domain=KMErrorDomain Code=27 "Extension with identifiers
+org.marvellw8897.MarvellAirPort not approved to load. Please approve using
+System Settings." UserInfo={NSLocalizedDescription=Extension with identifiers
+org.marvellw8897.MarvellAirPort not approved to load. Please approve using
+System Settings.}
+```
+
+这条和二进制无关：kext 还没进内核集合，系统在**批准**这一层就把请求退回来了。实测证据：
+同一份 bundle 连跑三次，前两次都是 Code=27，第三次 `== 加载成功`；中间没有重新构建、没有改
+plist，恢复的仍是同一份 `MarvellAirPort.kext`。
+
+两种错误的区分方式（这一路踩坑最需要的一条）：
+
+| 报错 | 层次 | 该看什么 |
+| --- | --- | --- |
+| `Code=27 … not approved to load` | 系统策略 | 系统设置 → 隐私与安全性 → 底部“允许”；或走 §5.2 的 OpenCore 注入 |
+| `Code=31 … Failed to bind` / `Malformed vtable` / `_kmod_info` / `weak references` | 二进制 | 二进制本身的问题，见 §7.5.1–§7.5.7 |
+
+结论：Code=31 系列才是我们代码要改；Code=27 出现时二进制哪怕完全正确也会被同样拒绝，
+别去改 plist 或反复重签。
+
+装载成功也不等于驱动起来了，三层要分开看：
+
+1. **收进内核集合**：`kmutil load -p` 返回 0，`kmutil showloaded` 里出现 bundle id；
+2. **personality 匹配**：IORegistry 里出现 `MarvellAirPort` 实例（PCI 11ab:2b38 被匹配上）；
+3. **start() 成功**：BAR 映射、固件下载、工作循环都过了，才会创建接口。
+
+第 1 层过了、第 2/3 层失败是常态，尤其链接了占位固件（`--allow-fw-stub`）的构建：
+`start()` 里 `firmwareImage()` 会因为长度为 0 直接失败。`scripts/一键安装.command` 现在在
+“加载成功”之后自动跑 `verify_started()`，一次打出 IORegistry 实例、最近 3 分钟的驱动日志和
+当前网络接口列表，不用再手敲 `ioreg` / `log show`。
+
 ### 7.6 加载后没有 Wi-Fi 接口
 
 按顺序查：

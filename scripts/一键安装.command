@@ -411,6 +411,37 @@ set_wifi_dep() {   # $1=id $2=ver，先删掉其它 IO80211 家族的键再加�
     set_lib "$1" "$2"
 }
 
+# 装载成功只是第一关：kmutil 把 kext 收进内核集合，并不代表它匹配上了 PCI 设备，
+# 更不代表 start() 成功了。最省事的两个判据：IORegistry 里有没有服务实例，以及
+# 最近几分钟内核日志里它在说什么。用户不必再自己敲 ioreg/log。
+verify_started() {
+    local io_class out
+    io_class="${NAME}"      # bundle 名与本类的 IOClass 一致；若哪天改名，这里只是少打一行
+    if have ioreg; then
+        out="$(ioreg -rc "${io_class}" -d 2 2>/dev/null || true)"
+        # grep -c 而不是 -q：-q 一命中就退出，让 printf 吃 SIGPIPE，pipefail 下判断会反过来。
+        if [ -n "${out}" ] && [ "$(printf '%s\n' "${out}" | grep -c "${io_class}" || true)" -gt 0 ]; then
+            say "设备已匹配: IORegistry 里有 ${io_class} 实例"
+            printf '%s\n' "${out}" | grep -E '"(IOClass|IOPCIMatch|IOProviderClass|IOModel)"' \
+                | head -n 8 | sed 's/^/   /' || true
+        else
+            warn "kext 已收进内核集合，但 IORegistry 里没有 ${io_class} 实例。"
+            note "通常意味着没匹配到 PCI 设备，或 probe()/start() 返回了失败。"
+            note "若链接的是占位固件（0 字节），probe 会在这里失败——这是预期行为，不是装载问题。"
+        fi
+    fi
+    if have log; then
+        note "最近 3 分钟与 ${NAME} 有关的内核日志（末尾 40 行）:"
+        log show --last 3m --style compact \
+            --predicate "senderImagePath CONTAINS \"${NAME}\" OR eventMessage CONTAINS \"${NAME}\"" \
+            2>/dev/null | tail -n 40 | sed 's/^/   /' || true
+    fi
+    if have ifconfig; then
+        note "当前网络接口:"
+        ifconfig -a 2>/dev/null | grep -E '^[a-z0-9]+:' | sed 's/^/   /' || true
+    fi
+}
+
 say "尝试加载"
 LOAD_OK=0
 
@@ -478,6 +509,7 @@ done
 # grep -c（而不是 -q）读完整份输入：-q 一命中就退出会让 kmutil 吃到 SIGPIPE。
 if have kmutil && [ "$(kmutil showloaded 2>/dev/null | grep -ci "${NAME}" || true)" -gt 0 ]; then
     say "加载成功: ${KEXT_BID}"
+    verify_started
 elif [ "${LOAD_OK}" = 1 ]; then
     warn "加载命令已返回成功，但 kmutil showloaded 未确认。"
 else
