@@ -35,6 +35,8 @@
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
+#include <Airport/IO80211Controller.h>
+
 #include "MarvellAirPortInterface.hpp"
 #include "mv_pci_hw.hpp"
 

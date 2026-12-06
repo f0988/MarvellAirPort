@@ -92,8 +92,13 @@ fi
 # below asks for x86_64, so the objects must be built for that slice as well.
 # On an Apple silicon runner clang would otherwise default to arm64.
 CFLAGS=(-std=c99 -arch x86_64 -mkernel -O2 -g -fno-builtin -fvisibility=hidden -Wall -Wextra -Werror)
+# Kernel.framework's own headers are not override-clean and mark the whole
+# IOKit networking family deprecated in favour of DriverKit.  Those warnings are
+# in Apple's headers, cannot be fixed here, and -Werror would turn them into
+# build failures.
 CXXFLAGS=(-std=c++17 -arch x86_64 -fapple-kext -fno-exceptions -fno-rtti -fno-threadsafe-statics
-          -nostdinc++ -mkernel -O2 -g -fno-builtin -fvisibility=hidden -Wall -Wextra -Werror)
+          -nostdinc++ -mkernel -O2 -g -fno-builtin -fvisibility=hidden -Wall -Wextra -Werror
+          -Wno-inconsistent-missing-override -Wno-deprecated-declarations)
 
 SRCS_C=("${ROOT}"/src/core/*.c "${ROOT}"/src/crypto/*.c)
 SRCS_CXX=("${ROOT}"/src/kext/*.cpp)

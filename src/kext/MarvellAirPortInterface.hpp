@@ -22,6 +22,12 @@
 
 #include <IOKit/network/IOEthernetInterface.h>
 
+/*
+ * IO80211Interface.h is not self-contained: it uses IO80211LinkState and
+ * ether_addr and returns IO80211FlowQueue without declaring any of them.  In
+ * Apple's family those come from the controller header, so include it first.
+ */
+#include "Airport/IO80211Controller.h"
 #include "Airport/IO80211Interface.h"
 
 /* Widest rate table the stack accepts (APPLE80211_MAX_RATES). */

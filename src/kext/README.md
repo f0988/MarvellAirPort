@@ -175,6 +175,7 @@ The flags it uses that this layer depends on:
 | --- | --- |
 | `-I include -I include/Airport` | vendored Apple declarations must win over any SDK copy |
 | `-I …/Kernel.framework/Headers` | `IOCommandGate`, `IOService`, `IOPCIDevice` and the BSD KPI headers live in `Kernel.framework`; they are not in the user-space `IOKit.framework`. The script reads the path from `xcrun --show-sdk-path` and falls back to `/Library/Developer/KDKs` |
+| `-Wno-inconsistent-missing-override -Wno-deprecated-declarations` | `Kernel.framework` is not override-clean and marks the IOKit networking family deprecated in favour of DriverKit; `-Werror` would otherwise reject Apple's own headers |
 | `-D__IO80211_TARGET=__MAC_12_0` | selects the `apple80211_scan_result` layout and the `apple80211_capability_data` size: `asr_ie_data` is the inline `uint8_t[1024]` at 0x8c for 12.0+, and `capabilities[11]` below 14.0 |
 | `-DKERNEL=1 -D__KERNEL__=1` | libkern/kernel headers |
 | `-fapple-kext -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc++` | kernel C++: no EH, no RTTI, no guard variables, no STL |
