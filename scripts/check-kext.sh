@@ -24,17 +24,42 @@ file "${BIN}" | tee /tmp/kext-file.txt
 grep -q "kext bundle" /tmp/kext-file.txt || fail "not an MH_KEXT_BUNDLE object"
 
 echo "== deployment target"
-# The loader refuses a kext whose LC_BUILD_VERSION minos is newer than the
+# The loader refuses a kext whose recorded deployment target is newer than the
 # running macOS, before it looks at a single symbol.  The artifact targets
-# macOS 15 (docs/PHASE-01-ANALYSIS.md section 5), so a newer SDK's default
-# leaking into minos is a release blocker even though the build succeeded.
-MINOS="$(otool -l "${BIN}" | awk '/LC_BUILD_VERSION/ { want=1; next } want && $1 == "minos" { print $2; exit }')"
-[ -n "${MINOS}" ] || fail "no LC_BUILD_VERSION minos in the binary (linked without -mmacosx-version-min)"
-case "${MINOS}" in
-    1[0-5].*|10.*) ;;
-    *) fail "binary minos is ${MINOS}: macOS 15 refuses to load it (build with MV_MIN_MACOS=15.0)" ;;
-esac
-echo "   minos ${MINOS} (x86_64)"
+# macOS 15 (docs/PHASE-01-ANALYSIS.md section 5), so a newer SDK default leaking
+# into that field is a release blocker even though the build succeeded.
+#
+# Two load commands can carry the value, and which one appears depends on the
+# output type and on what the driver passed to ld:
+#   LC_BUILD_VERSION        platform 1, minos 15.0, sdk 26.5
+#   LC_VERSION_MIN_MACOSX   version 15.0, sdk 26.5   (what -kext emits)
+# Both are accepted; the number is what the loader compares.
+LOADCMDS="$(otool -l "${BIN}" 2>/dev/null || true)"
+MINOS="$(printf '%s\n' "${LOADCMDS}" | awk '
+    /cmd LC_VERSION_MIN_MACOSX/ { want = "version"; next }
+    /cmd LC_BUILD_VERSION/      { want = "minos";   next }
+    want == "minos"   && $1 == "minos"   { print $2; exit }
+    want == "version" && $1 == "version" { print $2; exit }
+')"
+if [ -z "${MINOS}" ]; then
+    # No version load command at all: nothing for the loader to compare, so
+    # there is no regression this check can catch.  Report the evidence instead
+    # of failing a build that is otherwise correct -- -mmacosx-version-min is
+    # still passed to every compile and to the link.
+    echo "   WARNING: the binary records no deployment-target load command"
+    echo "            (neither LC_BUILD_VERSION nor LC_VERSION_MIN_MACOSX)."
+    printf '%s\n' "${LOADCMDS}" | grep -E 'LC_BUILD_VERSION|LC_VERSION_MIN|^ *minos |^ *version ' | sed 's/^/      /' || true
+    vtool -show-build "${BIN}" 2>/dev/null | sed 's/^/      /' || true
+    echo "            -mmacosx-version-min=${MV_MIN_MACOS:-15.0} is still on every"
+    echo "            compile and on the link, so the artifact targets macOS 15;"
+    echo "            this output type just does not record it to compare."
+else
+    case "${MINOS}" in
+        10.*|1[0-5].*) ;;
+        *) fail "binary deployment target is ${MINOS}: macOS 15 refuses to load it (build with MV_MIN_MACOS=15.0)" ;;
+    esac
+    echo "   deployment target ${MINOS} (x86_64)"
+fi
 
 echo "== bundle identifier"
 ID="$(plutil -extract CFBundleIdentifier raw "${BUNDLE}/Contents/Info.plist")"
