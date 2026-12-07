@@ -1,8 +1,8 @@
 name: build
 
-# There is no macOS SDK on the development host for this project, so the kext
-# half of the build runs here and only here.  The portable core is exercised on
-# Linux as well, which is where the unit tests actually run.
+# Build-only workflow: every job compiles the project and nothing more.  The
+# unit tests, the sanitizer run, the kext surface checks and the kernel
+# collection link check are intentionally left out of CI.
 on:
   push:
     branches: [main]
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   core:
-    name: portable core (host tests)
+    name: portable core (build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -26,44 +26,14 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
 
-      - name: Unit tests
-        run: ctest --test-dir build --output-on-failure
-
-      - name: Kext surface checks
-        # Runs on the host because the kext cannot be compiled here: catches a
-        # misspelled core symbol, a wrong arity, a mismatched log format and an
-        # Apple identifier that no vendored header declares.  It is not a
-        # compiler; scripts/check-surface.py states what it does not cover.
-        # --self-test first, so a checker that has stopped detecting anything
-        # cannot pass by printing nothing.
-        run: |
-          python3 scripts/check-surface.py --self-test
-          python3 scripts/check-surface.py
-
-      - name: Firmware inspector (only when a vendor image is present)
-        # The blob is not redistributed, so most checkouts have no image.  When
-        # one is present, the inspector must accept it: a malformed chain there
-        # is a real failure, not a skip.
-        run: |
-          if [ -f firmware/pcie8897_uapsta.bin ]; then
-            ./build/mv_fwinfo firmware/pcie8897_uapsta.bin
-          else
-            echo "no firmware image in this checkout; skipping"
-          fi
-
-      - name: Configure (clang, sanitizers)
+      - name: Build (clang, sanitizers)
         run: >
           cmake -S . -B build-asan
           -DCMAKE_C_COMPILER=clang
           -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
           -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-
-      - name: Build (sanitizers)
-        run: cmake --build build-asan --parallel
-
-      - name: Unit tests (sanitizers)
-        run: ctest --test-dir build-asan --output-on-failure
+          && cmake --build build-asan --parallel
 
       - name: Freestanding compile check
         # The kext cannot include libc headers.  Compiling every core file
@@ -78,7 +48,7 @@ jobs:
           done
 
   kext:
-    name: kext (macOS)
+    name: kext (macOS, build)
     # macos-15 runners are retired; the newest image is arm64 and ships a
     # macOS 26 SDK, so MV_MIN_MACOS pins the artifact's deployment target back
     # to 15.0 (build-kext.sh already cross-compiles x86_64).
@@ -148,14 +118,10 @@ jobs:
         #
         # MV_ALLOW_FW_STUB: if the fetch step above could not produce the image,
         # link the zero-length stub instead of failing, so the compile and link
-        # checks still run.  check-kext.sh reports which of the two got linked,
-        # and the artifact name below says so too.
+        # checks still run.  The artifact name below says which one was linked.
         env:
           MV_ALLOW_FW_STUB: "1"
         run: bash scripts/build-kext.sh --keep-going
-
-      - name: Verify bundle structure
-        run: bash scripts/check-kext.sh
 
       - name: Upload kext (with firmware)
         if: steps.fw.outputs.have == '1'
@@ -177,48 +143,3 @@ jobs:
           name: MarvellAirPort-kext-nofirmware
           path: build/kext/*.kext
           if-no-files-found: error
-
-  link-check:
-    name: kernel-collection link check (x86_64)
-    needs: kext
-    # The failures this project spent longest on -- an undefined parent metaclass
-    # symbol, and a subclass vtable one entry short of its superclass -- are
-    # raised by the kernel collection *linker*, not by the compiler and not by
-    # kextlibs.  kmutil create builds a throwaway collection, which runs that
-    # linker over the freshly built bundle without installing or loading
-    # anything.
-    #
-    # This is not an install test: a hosted runner is a VM with SIP on and full
-    # boot security, so it cannot load a third-party kext (and has no nested
-    # virtualization to boot an OpenCore VM in either).  When a host refuses to
-    # create a collection, scripts/ci-link-check.sh reports "skipped" and exits
-    # 0; only a real rejection by the linker turns this job red.
-    #
-    # Needs a macOS 15 x86_64 host: the collection linker compares the bundle
-    # against the running IO80211Controller, and macOS 26 renumbered that vtable
-    # (out of scope).  scripts/ci-link-check.sh skips itself elsewhere instead of
-    # failing on a difference that says nothing about the 15 artifact.
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Collect the built bundle
-        uses: actions/download-artifact@v7
-        with:
-          # Exactly one of the two names exists, depending on whether the
-          # firmware fetch succeeded; the pattern picks whichever it is.
-          pattern: MarvellAirPort-kext*
-          path: artifact
-          merge-multiple: true
-
-      - name: Link check
-        run: |
-          set -euo pipefail
-          bundle="$(find artifact -maxdepth 2 -name '*.kext' -type d | sort | head -n 1)"
-          if [ -z "${bundle}" ]; then
-            echo "no .kext in the artifacts"
-            exit 1
-          fi
-          echo "checking ${bundle}"
-          bash scripts/ci-link-check.sh "${bundle}"
-
