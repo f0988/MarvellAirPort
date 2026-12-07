@@ -267,7 +267,10 @@ mv_status_t mv_scan_parse_response(const void *rsp, size_t len,
          * negates it into dBm (scan.c:1806-1812).  The parser is documented
          * as consuming the legacy format; extended-scan reports carry RSSI in
          * a TLV and use a different framing (scan.c:2615-2744). */
-        rssi = -(int16_t)bcn[SCAN_BCN_RSSI_OFF];
+        /* Negating a byte promotes to int; cast back explicitly, because clang
+         * now warns (-Wimplicit-int-conversion-on-negation) on the implicit
+         * narrowing. */
+        rssi = (int16_t)(-(int32_t)bcn[SCAN_BCN_RSSI_OFF]);
         beacon_period = mv_get_le16(bcn + SCAN_BCN_PERIOD_OFF);
         cap_info = mv_get_le16(bcn + SCAN_BCN_CAP_OFF);
 

@@ -436,8 +436,6 @@ void MarvellAirPort::free(void)
 
 bool MarvellAirPort::start(IOService *provider)
 {
-    bool result = false;
-    
     fProvider = OSDynamicCast(IOPCIDevice, provider);
     if (fProvider == NULL) {
         MV_LOGE("start: provider is not an IOPCIDevice");
@@ -2908,8 +2906,10 @@ IOReturn MarvellAirPort::getRSSI(void *data)
                 }
                 if (measured != 0) {
                     value = measured;
+                    /* dBm fits int16_t by a wide margin; the cast is explicit
+                     * so a newer clang's -Wimplicit-int-conversion stays quiet. */
                     fLink.setCurrentRssi(value,
-                                                mv_rssi_to_metric(value));
+                                         mv_rssi_to_metric((int16_t)value));
                 }
             } else {
                 MV_LOGD("rssi: response did not decode");
