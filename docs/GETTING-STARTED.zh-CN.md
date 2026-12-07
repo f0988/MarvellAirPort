@@ -845,26 +845,42 @@ plist，恢复的仍是同一份 `MarvellAirPort.kext`。
 
 第 1 层过了、第 2/3 层失败是常态，尤其链接了占位固件（`--allow-fw-stub`）的构建：
 `start()` 里 `firmwareImage()` 会因为长度为 0 直接失败。`scripts/一键安装.command` 现在在
-“加载成功”之后自动跑 `verify_started()`，一次打出 IORegistry 实例、最近 3 分钟的驱动日志和
-当前网络接口列表，不用再手敲 `ioreg` / `log show`。
+“加载成功”之后自动跑 `verify_started()`，一次打出 IORegistry 实例、最近 15 分钟的驱动日志和
+当前网络接口列表，不用再手敲 `ioreg` / `log show`。注意这一层还受“内核里跑的是不是磁盘上
+这份”影响，见 §7.6 第 1 步。
 
 ### 7.6 加载后没有 Wi-Fi 接口
 
-按顺序查（第 0 步最容易漏，15.8.3 实测就卡在这里）：
+按顺序查（第 0、1 步最容易漏，15.8.3 实测就卡在这里）：
 
-0. **这台机器上到底有没有这块卡**：`ioreg -l -w0 -c IOPCIDevice | grep -c -e '11ab,2b38'
-   -e '<ab110000>'`。结果是 0 就到此为止——kext 能装载、能进内核集合，但永远匹配不上，
-   `probe` 不会执行，驱动日志因此完全是空的。没有硬件时任何代码改动都不会有输出。
-   （注意：装 OpenCore 的普通 PC 是目标环境；在真正的 MacBook Pro 上这块 Marvell 卡
-   不存在，表现为“装载成功但什么都不发生”。）
-1. `kmutil showloaded | grep -i marvell` 是否真的加载；
-2. `ioreg -r -n MarvellAirPort -l` 是否出现；
-3. 驱动日志是否报 BAR 映射失败、work loop 为空、固件缺失；
-4. 如果日志说 `the linked firmware image is empty`，确认 `firmware/pcie8897_uapsta.bin`
+0. **这台机器上到底有没有这块卡**：跑 `scripts/diagnose_macos.sh` 的检查 2，或手敲
+   `ioreg -l -w0 -c IOPCIDevice | grep -E '"(vendor|device)-id"'`，看有没有**同一个**
+   节点同时是 vendor `<ab110000>`、device `<382b0000>`。没有就到此为止——kext 能装载、
+   能进内核集合，但永远匹配不上，`probe` 不会执行，驱动日志因此完全是空的。没有硬件
+   时任何代码改动都不会有输出。（注意：装 OpenCore 的普通 PC 是目标环境；在真正的
+   MacBook Pro 上这块 Marvell 卡不存在，表现为“装载成功但什么都不发生”。
+   不要再只 grep `<ab110000>`：那是 Marvell 的厂商 id，任何一块 Marvell 设备——网卡、
+   SATA 控制器——都会命中，这条假阳性曾把“没有卡”判成“有卡”。）
+1. **磁盘上这份是不是内核里正在跑的那份**：`kmutil load -p` 对已经加载的 kext 是空操作，
+   它只把新 bundle 收进内核集合，内核里跑的仍是开机时那份旧二进制。于是“装完、加载成功”
+   之后日志全空，其实是旧代码的结果，`start()` 的报错发生在开机那一刻，
+   `log show --last 3m` 里当然没有。两个判据：
+   `kmutil showloaded -b org.marvellw8897.MarvellAirPort` 是否早就在列；
+   `stat -f%m /Library/Extensions/MarvellAirPort.kext/Contents/MacOS/MarvellAirPort`
+   是否大于 `sysctl -n kern.boottime` 里的 sec（大于就是开机后才装进来的）。
+   `scripts/一键安装.command` 现在安装前先记下“是否已加载”，装完先
+   `kmutil unload -b` 再加载；卸不掉会提示“本次二进制要重启后才生效”。
+2. `kmutil showloaded | grep -i marvell` 是否真的加载；
+3. `ioreg -r -n MarvellAirPort -l` 是否出现；没有实例时按驱动日志分三层：
+   完全没有 `probe: offered` 行 = personality 没匹配上；`probe: declined` = 匹配上了但被拒；
+   `probe: accepted` 之后没有 `start:` 行 = `start()` 之前就失败了；
+4. 驱动日志是否报 BAR 映射失败、work loop 为空、固件缺失；
+5. 如果日志说 `the linked firmware image is empty`，确认 `firmware/pcie8897_uapsta.bin`
    存在，重新跑一次 `scripts/build-kext.sh`（它会重新生成 blob），再装。
 
-`scripts/一键安装.command` 在“加载成功”之后会自动跑 `verify_started()`，把第 0、2、3 步和
-当前网络接口一次打出来，不需要手敲这些命令。
+`scripts/一键安装.command` 在“加载成功”之后会自动跑 `verify_started()`，把上面的 PCI
+判定、IORegistry 实例、最近 15 分钟的驱动日志和当前网络接口一次打出来，不需要手敲这些命令。
+`probe()` 的日志是这一轮新加的：没有它，“没匹配上”和“匹配上了但 start 失败”只能靠猜。
 
 ### 7.7 加载时 panic
 

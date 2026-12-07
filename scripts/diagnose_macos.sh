@@ -2,74 +2,138 @@
 #
 # MarvellAirPort - 快速诊断脚本
 #
-# 在真机上运行,收集驱动加载状态和错误信息
+# 在真机上运行,收集驱动加载状态和错误信息。只读,不改任何东西。
+#
+# 判定顺序与 docs/GETTING-STARTED.zh-CN.md §7.6 一致:
+#   1. 有没有加载        2. 有没有这块卡      3. personality 有没有匹配上
+#   4. start() 走到哪一步 5. 有没有 Wi-Fi 接口  6. 装进来的是不是正在跑的那份
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-set -e
+set -uo pipefail
+
+NAME="MarvellAirPort"
+BUNDLE_ID="org.marvellw8897.${NAME}"
+DEST="/Library/Extensions/${NAME}.kext"
+VENDOR="ab110000"     # 11ab = Marvell
+DEVICE="382b0000"     # 2b38 = 88W8897
+
+say()  { printf '== %s\n' "$*"; }
+note() { printf '   %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+have() { command -v "$1" >/dev/null 2>&1; }
+epoch_to_time() { date -r "$1" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$1"; }
 
 echo "=== MarvellAirPort 快速诊断 ==="
-echo ""
 echo "时间: $(date)"
+echo "主机: $(sw_vers -productVersion 2>/dev/null) ($(sw_vers -buildVersion 2>/dev/null), $(uname -m))"
 echo ""
 
-# 检查是否以 root 运行
 if [ "$(id -u)" -ne 0 ]; then
-    echo "⚠️  警告: 未以 root 运行,某些检查可能失败"
+    warn "未以 root 运行: kmutil showloaded / log show 可能被拒，建议 sudo 再跑一次"
     echo ""
 fi
 
-echo "检查 1: 驱动是否已加载"
-echo "----------------------------------------"
-if kextstat | grep -q "com.marvell.MarvellAirPort"; then
-    echo "✅ 驱动已加载"
-    kextstat | grep "com.marvell.MarvellAirPort"
+# ---------------------------------------------------------------------------
+say "检查 1: kext 是否已加载"
+# grep -c 而不是 -q: -q 一命中就退出，让 kmutil 吃 SIGPIPE，pipefail 下判断会反过来。
+if have kmutil && [ "$(kmutil showloaded 2>/dev/null | grep -c "${BUNDLE_ID}" || true)" -gt 0 ]; then
+    note "已加载:"
+    kmutil showloaded 2>/dev/null | grep "${BUNDLE_ID}" | sed 's/^/   /' || true
+elif have kextstat && [ "$(kextstat 2>/dev/null | grep -c "${BUNDLE_ID}" || true)" -gt 0 ]; then
+    note "已加载（kextstat）:"
+    kextstat 2>/dev/null | grep "${BUNDLE_ID}" | sed 's/^/   /' || true
 else
-    echo "❌ 驱动未加载"
+    warn "未显示为已加载。先跑 scripts/一键安装.command。"
+fi
+
+# ---------------------------------------------------------------------------
+say "检查 2: 本机有没有 88W8897 (11ab:2b38)"
+# 只按 vendor 判是假阳性: <ab110000> 是 Marvell 的厂商 id，任何一块 Marvell 设备
+# (网卡、SATA 控制器) 都会命中。必须同一个节点里 vendor 和 device 都对上。
+pci_nodes="$(ioreg -l -w0 -c IOPCIDevice 2>/dev/null | awk -v v="${VENDOR}" -v d="${DEVICE}" '
+    function flush() {
+        if (vid ~ v && did ~ d) { print nm; hit = 1 }
+        vid = ""; did = ""
+    }
+    /^[ \t]*\+-o / {
+        flush()
+        nm = $0
+        sub(/^[ \t]*\+-o /, "", nm)
+        next
+    }
+    /"vendor-id"[ \t]*= <[0-9a-fA-F]+>/ { vid = $0 }
+    /"device-id"[ \t]*= <[0-9a-fA-F]+>/ { did = $0 }
+    END { flush(); exit (hit ? 0 : 1) }
+' || true)"
+if [ -n "${pci_nodes}" ]; then
+    note "找到:"
+    printf '%s\n' "${pci_nodes}" | sed 's/^/   /'
+else
+    warn "没有 11ab:2b38。"
+    note "没有这块卡时 kext 照样能装载、能进内核集合，但永远匹配不上，probe 不会执行，驱动日志是空的。"
+    note "这不是装载失败。当前所有 PCI 设备的 vendor/device:"
+    ioreg -l -w0 -c IOPCIDevice 2>/dev/null \
+        | grep -E '"(vendor|device)-id"' | sed 's/^/   /' | head -n 20 || true
+fi
+
+# ---------------------------------------------------------------------------
+say "检查 3: personality 是否匹配 (IORegistry 里有没有 ${NAME} 实例)"
+if [ "$(ioreg -rc "${NAME}" -d 2 2>/dev/null | grep -c "${NAME}" || true)" -gt 0 ]; then
+    note "已匹配，实例属性:"
+    ioreg -rc "${NAME}" -l 2>/dev/null \
+        | grep -E '"(IOClass|IOPCIMatch|IOProviderClass|IOModel|IO80211DriverVersion)"' \
+        | head -n 8 | sed 's/^/   /' || true
+else
+    warn "没有实例。三层分开看:"
+    note "  完全没有 'probe: offered' 日志 → personality 没匹配上（多半是没有这块卡）"
+    note "  'probe: declined'              → 匹配上了但被拒"
+    note "  'probe: accepted' 后没有 start → start() 之前就失败了"
+fi
+
+# ---------------------------------------------------------------------------
+say "检查 4: 驱动日志 (最近 15 分钟)"
+if have log; then
+    # 驱动每条日志都带 "MarvellAirPort: " 前缀（src/kext/MarvellAirPort.cpp 的
+    # marvellLogSink）。窗口不能太短: kext 若是开机时就加载的，start() 的报错在
+    # 开机那一刻，最近几分钟里什么都没有。
+    out="$(log show --last 15m --info --style compact \
+              --predicate "eventMessage CONTAINS \"${NAME}: \"" 2>/dev/null | tail -n 40 || true)"
+    if [ -n "${out}" ]; then
+        printf '%s\n' "${out}" | sed 's/^/   /'
+    else
+        note "最近 15 分钟没有任何驱动日志。"
+        note "若 kext 是开机时就加载的，把窗口放大再试:"
+        note "  log show --last 2h --info --predicate 'eventMessage CONTAINS \"${NAME}: \"'"
+    fi
+else
+    warn "没有 log 命令"
+fi
+
+# ---------------------------------------------------------------------------
+say "检查 5: Wi-Fi 接口"
+if [ "$(ifconfig -a 2>/dev/null | grep -c '^en' || true)" -gt 0 ]; then
+    note "网络接口:"
+    ifconfig -a 2>/dev/null | grep -E '^[a-z0-9]+:' | sed 's/^/   /' || true
+else
+    warn "一个 en* 接口都没有"
+fi
+
+# ---------------------------------------------------------------------------
+say "检查 6: 内核里跑的是不是磁盘上这份"
+boot_sec="$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9][0-9]*\).*/\1/p' | head -n1)"
+if [ -d "${DEST}" ]; then
+    inst_sec="$(stat -f%m "${DEST}/Contents/MacOS/${NAME}" 2>/dev/null || true)"
+    note "磁盘上的二进制: $([ -n "${inst_sec:-}" ] && epoch_to_time "${inst_sec}" || echo '不存在')"
+    note "本次开机时间:   $([ -n "${boot_sec:-}" ] && epoch_to_time "${boot_sec}" || echo '未知')"
+    if [ -n "${boot_sec:-}" ] && [ -n "${inst_sec:-}" ] && [ "${inst_sec}" -gt "${boot_sec}" ]; then
+        warn "二进制比本次开机还新: 如果这个 kext 开机时就已加载，内核里跑的是旧二进制，重启后才换。"
+    fi
+else
+    note "${DEST} 不存在"
 fi
 
 echo ""
-echo "检查 2: PCI 设备是否存在"
-echo "----------------------------------------"
-if system_profiler SPPCIDataType | grep -q "88W8897"; then
-    echo "✅ 检测到 Marvell 88W8897 设备"
-    system_profiler SPPCIDataType | grep -A 10 "88W8897"
-else
-    echo "❌ 未检测到 Marvell 88W8897 设备"
-fi
-
-echo ""
-echo "检查 3: Wi-Fi 接口是否存在"
-echo "----------------------------------------"
-if ifconfig | grep -q "en"; then
-    echo "✅ 检测到网络接口:"
-    ifconfig | grep "^en" | cut -d: -f1
-else
-    echo "⚠️  未检测到网络接口"
-fi
-
-echo ""
-echo "检查 4: 最近的驱动日志 (最近 5 分钟)"
-echo "----------------------------------------"
-log show --predicate 'subsystem == "com.marvell.MarvellAirPort"' --last 5m --style compact | tail -20
-
-echo ""
-echo "检查 5: 错误日志"
-echo "----------------------------------------"
-log show --predicate 'subsystem == "com.marvell.MarvellAirPort" AND eventType == error' --last 10m --style compact | tail -10
-
-echo ""
-echo "检查 6: 关键初始化日志"
-echo "----------------------------------------"
-log show --predicate 'subsystem == "com.marvell.MarvellAirPort" AND eventMessage CONTAINS "workloop:"' --last 10m --style compact | tail -5
-log show --predicate 'subsystem == "com.marvell.MarvellAirPort" AND eventMessage CONTAINS "start:"' --last 10m --style compact | tail -15
-
-echo ""
-echo "=== 诊断完成 ==="
-echo ""
-echo "建议:"
-echo "  - 如果驱动未加载,尝试: sudo kmutil load -b com.marvell.MarvellAirPort"
-echo "  - 如果设备未检测到,检查硬件连接"
-echo "  - 如果接口不存在,查看错误日志找出失败原因"
-echo "  - 完整日志: log show --predicate 'subsystem == \"com.marvell.MarvellAirPort\"' --last 1h"
-echo ""
+say "诊断完成"
+note "完整日志: log show --last 2h --info --predicate 'eventMessage CONTAINS \"${NAME}: \"'"
+note "装载/卸载: sudo kmutil load -p ${DEST} / sudo kmutil unload -b ${BUNDLE_ID}"

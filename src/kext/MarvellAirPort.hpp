@@ -149,6 +149,17 @@ class MarvellAirPort : public IO80211Controller {
 public:
     /* --- IOService ---------------------------------------------------- */
     bool init(OSDictionary *properties) APPLE_KEXT_OVERRIDE;
+
+    /*
+     * PRIVATE: IOService::probe(IOService *, SInt32 *)
+     *
+     * Only overridden to log.  "Loaded but no IORegistry instance" has three
+     * very different causes (personality never matched, probe declined, or
+     * start() failed before its first log), and without a line from probe()
+     * they are indistinguishable: init() and start() log, but a candidate
+     * that never matches never reaches either.
+     */
+    bool probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
     void free(void) APPLE_KEXT_OVERRIDE;
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE;

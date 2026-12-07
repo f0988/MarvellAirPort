@@ -78,10 +78,15 @@ since unloading by bundle id is the only reliable way.
 
 ## 4. What to capture, in order
 
-1. `kmutil showloaded | grep -i marvell` — did it load?
-2. `log show --last 3m --predicate 'process == "kernel"' | grep -i -E 'marvell|airport'`
-   — the bring-up log, firmware download, HW-spec MAC, and the first thing that
-   failed.
+1. `kmutil showloaded | grep -i marvell` — did it load? (A loaded kext is not
+   necessarily the binary on disk: `kmutil load -p` is a no-op for an already
+   loaded kext, so if the bundle was replaced after boot the running code is the
+   old one. Compare `stat -f%m` of the binary with `sysctl -n kern.boottime`.)
+2. `log show --last 15m --info --predicate 'eventMessage CONTAINS "MarvellAirPort: "'`
+   — every driver line carries that prefix. No `probe:` line at all means the
+   personality never matched (usually: no 11ab:2b38 card); `probe: declined`
+   means it matched and was refused; `probe: accepted` with no `start:` line
+   means `start()` failed before its first log.
 3. `ioreg -r -n MarvellAirPort -l` and `ioreg -p IOService -n IOPCIDevice` —
    did the personality attach, and to which device?
 4. `networksetup -listallhardwareports`, `ifconfig -l` — is there an `enN`

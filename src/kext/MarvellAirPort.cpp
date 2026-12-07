@@ -434,6 +434,33 @@ void MarvellAirPort::free(void)
     IO80211Controller::free();
 }
 
+/*
+ * 有了这一条，"加载成功但 IORegistry 里没有实例"才分得清是哪一层：
+ *   没有 probe 行        → personality 没匹配上（卡不在，或 IOPCIPrimaryMatch 不对）
+ *   probe: declined      → 匹配上了，但被家族或本类的 probe 拒了
+ *   probe: accepted 之后没有 start 行 → start() 之前就失败了
+ * 以前这三层只能靠猜，因为 init()/start() 都在这之后，卡在匹配上时根本不会被调用。
+ *
+ * 只读 config space，不碰硬件：这里比 start() 早，任何寄存器操作都可能踩到
+ * 还没映射的 BAR。
+ */
+bool MarvellAirPort::probe(IOService *provider, SInt32 *score)
+{
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+    if (pci != NULL) {
+        MV_LOGI("probe: offered PCI %04x:%04x",
+                (unsigned)pci->configRead16(kIOPCIConfigVendorID),
+                (unsigned)pci->configRead16(kIOPCIConfigDeviceID));
+    } else {
+        MV_LOGI("probe: offered a non-PCI provider");
+    }
+
+    bool accepted = IO80211Controller::probe(provider, score);
+    MV_LOGI("probe: %s (score %d)", accepted ? "accepted" : "declined",
+            score ? (int)*score : -1);
+    return accepted;
+}
+
 bool MarvellAirPort::start(IOService *provider)
 {
     fProvider = OSDynamicCast(IOPCIDevice, provider);

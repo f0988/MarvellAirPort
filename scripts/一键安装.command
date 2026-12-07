@@ -28,6 +28,9 @@ pause_if_terminal() {
     fi
 }
 
+# epoch 秒 → 本地时间，失败就原样返回（用于 kern.boottime / stat -f%m 的比较说明）。
+_mv_time() { date -r "$1" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$1"; }
+
 usage() {
     cat <<'EOF'
 用法:
@@ -271,6 +274,15 @@ if ! codesign --verify --strict "${KEXT}"; then
 fi
 note "签名校验通过"
 
+# kmutil load -p 对“已经加载”的 kext 是空操作：它只把新 bundle 收进内核集合，
+# 内核里跑的还是开机时那份旧二进制。不先卸载，装完看到的日志全是旧代码的，
+# 甚至一条都没有——上一轮就是这样把“新二进制没跑”误判成“probe 没匹配”。
+WAS_LOADED=0
+if have kmutil && [ "$(kmutil showloaded 2>/dev/null | grep -ci "${WANT_ID}" || true)" -gt 0 ]; then
+    WAS_LOADED=1
+    note "${WANT_ID} 已经在运行；装完要卸载旧实例或重启，新二进制才会执行"
+fi
+
 say "安装到 ${DEST}"
 if [ -d "${DEST}" ]; then
     mkdir -p "${BACKUP_DIR}"
@@ -424,22 +436,43 @@ set_wifi_dep() {   # $1=id $2=ver，先删掉其它 IO80211 家族的键再加�
     set_lib "$1" "$2"
 }
 
+# 本机是否真的有 11ab:2b38。只按 vendor 判会假阳性：<ab110000> 是 Marvell 的厂商
+# id，任何一块 Marvell 设备（网卡、SATA 控制器）都会命中；真 device id 是 <382b0000>。
+# 之前两个模式一起 grep -c，于是“没有这块卡”被判成“有”，误导了一整轮排查。
+pci_8897_nodes() {
+    ioreg -l -w0 -c IOPCIDevice 2>/dev/null | awk '
+        function flush() {
+            if (vid ~ /ab110000/ && did ~ /382b0000/) { print nm; hit = 1 }
+            vid = ""; did = ""
+        }
+        /^[ \t]*\+-o / {
+            flush()
+            nm = $0
+            sub(/^[ \t]*\+-o /, "", nm)
+            next
+        }
+        /"vendor-id"[ \t]*= <[0-9a-fA-F]+>/ { vid = $0 }
+        /"device-id"[ \t]*= <[0-9a-fA-F]+>/ { did = $0 }
+        END { flush(); exit (hit ? 0 : 1) }
+    '
+}
+
 # 装载成功只是第一关：kmutil 把 kext 收进内核集合，并不代表它匹配上了 PCI 设备，
 # 更不代表 start() 成功了。最省事的两个判据：IORegistry 里有没有服务实例，以及
-# 最近几分钟内核日志里它在说什么。用户不必再自己敲 ioreg/log。
+# 内核日志里它在说什么。用户不必再自己敲 ioreg/log。
 verify_started() {
-    local io_class out pci_hit
+    local io_class out pci_nodes boot_sec inst_sec
     io_class="${NAME}"      # bundle 名与本类的 IOClass 一致；若哪天改名，这里只是少打一行
     if have ioreg; then
-        # 先回答更根本的问题：这台机器上到底有没有 11ab:2b38。没有卡的时候
-        # kext 照样能装、能进内核集合，但永远匹配不上，probe 不跑，日志因此是空的。
-        pci_hit="$(ioreg -l -w0 -c IOPCIDevice 2>/dev/null | grep -c -e '11ab,2b38' -e '<ab110000>' || true)"
-        if [ "${pci_hit:-0}" -gt 0 ]; then
+        pci_nodes="$(pci_8897_nodes || true)"
+        if [ -n "${pci_nodes}" ]; then
             note "PCI: 本机存在 11ab:2b38"
+            printf '%s\n' "${pci_nodes}" | sed 's/^/   /' || true
         else
-            warn "IORegistry 里找不到 PCI 设备 11ab:2b38（88W8897）。"
+            warn "IORegistry 里找不到 PCI 设备 11ab:2b38（真 device id 是 382b0000）。"
             note "没有这块卡时 kext 能装载但永远匹配不上，probe 不会执行，驱动日志自然是空的。"
             note "这不是装载失败，是这台机器上没有目标硬件。"
+            note "自己核对: ioreg -l -w0 -c IOPCIDevice | grep -E '\"(vendor|device)-id\"'"
         fi
         out="$(ioreg -rc "${io_class}" -d 2 2>/dev/null || true)"
         # grep -c 而不是 -q：-q 一命中就退出，让 printf 吃 SIGPIPE，pipefail 下判断会反过来。
@@ -449,8 +482,20 @@ verify_started() {
                 | head -n 8 | sed 's/^/   /' || true
         else
             warn "kext 已收进内核集合，但 IORegistry 里没有 ${io_class} 实例。"
-            note "通常意味着没匹配到 PCI 设备，或 probe()/start() 返回了失败。"
-            note "若链接的是占位固件，probe 会在这里失败——这是预期行为，不是装载问题。"
+            note "分三层看：完全没有 probe 日志 = personality 没匹配上（卡不在或匹配串不对）；"
+            note "probe: declined = 匹配上了但被拒；probe: accepted 之后没有 start 日志 = start() 之前就失败。"
+            if [ "${NEED_REBOOT:-0}" = 1 ]; then
+                note "注意：本次装的二进制还没运行过（旧实例卸不掉），先重启再判断。"
+            else
+                # 装进来的时间晚于开机时间，说明开机时加载的不可能是这份文件；
+                # 若它开机时就在，内核里跑的就是旧二进制。
+                boot_sec="$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9][0-9]*\).*/\1/p' | head -n1)"
+                inst_sec="$(stat -f%m "${DEST}/Contents/MacOS/${NAME}" 2>/dev/null || true)"
+                if [ -n "${boot_sec}" ] && [ -n "${inst_sec}" ] && [ "${inst_sec}" -gt "${boot_sec}" ]; then
+                    note "当前二进制 $(_mv_time "${inst_sec}") 才装进来，晚于本次开机 $(_mv_time "${boot_sec}")；"
+                    note "如果这个 kext 开机时就已加载，内核里跑的还是旧二进制，重启后再判断。"
+                fi
+            fi
         fi
     fi
     if have ifconfig; then
@@ -458,14 +503,30 @@ verify_started() {
         ifconfig -a 2>/dev/null | grep -E '^[a-z0-9]+:' | sed 's/^/   /' || true
     fi
     # log show 在这台机器上要十几秒（全量扫描系统日志）。放在最后，前面有用的
-    # 信息已经打完，按 ^C 也不会白跑。
+    # 信息已经打完，按 ^C 也不会白跑。窗口取 15 分钟而不是 3 分钟：kext 若是开机时
+    # 就装载的，start() 的报错发生在开机那一刻，最近几分钟里什么都没有。
+    # 按 "MarvellAirPort: " 前缀过滤：驱动每条日志都带它（见 marvellLogSink）。
     if have log; then
-        note "最近 3 分钟与 ${NAME} 有关的内核日志（末尾 40 行，可能要十几秒，可 ^C 跳过）:"
-        log show --last 3m --style compact \
-            --predicate "senderImagePath CONTAINS \"${NAME}\" OR eventMessage CONTAINS \"${NAME}\"" \
+        note "最近 15 分钟与 ${NAME} 有关的内核日志（末尾 40 行，可能要十几秒，可 ^C 跳过）:"
+        log show --last 15m --info --style compact \
+            --predicate "senderImagePath CONTAINS \"${NAME}\" OR eventMessage CONTAINS \"${NAME}:\"" \
             2>/dev/null | tail -n 40 | sed 's/^/   /' || true
     fi
 }
+
+# 已加载的 kext 没有“热替换”：内核里跑的还是旧代码，换文件、重建 aux KC 都要重启
+# 才生效。现场能做的只有先卸载旧实例，让下面的 load 真的把新二进制装进去。
+NEED_REBOOT=0
+if [ "${WAS_LOADED}" = 1 ]; then
+    say "卸载正在运行的旧实例"
+    if kmutil unload -b "${WANT_ID}" >"${LOG_DIR}/unload.log" 2>&1; then
+        note "旧实例已卸载，接下来加载的是刚装进去的二进制"
+    else
+        NEED_REBOOT=1
+        warn "旧实例卸不掉（可能仍在使用），本次装的二进制要重启后才生效。"
+        sed 's/^/   /' "${LOG_DIR}/unload.log" 2>/dev/null || true
+    fi
+fi
 
 say "尝试加载"
 LOAD_OK=0
@@ -555,4 +616,7 @@ fi
 
 say "完成：已签名、安装并尝试加载 ${KEXT_BID}"
 note "加载成功不等于 Wi-Fi 功能已通过验证。"
+if [ "${NEED_REBOOT:-0}" = 1 ]; then
+    note "旧实例仍在运行：本次装的二进制要重启后才执行，重启后再跑一次本脚本就能看到它是否 probe/start。"
+fi
 pause_if_terminal
