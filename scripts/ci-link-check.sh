@@ -24,6 +24,22 @@ set -u
 
 BUNDLE="${1:-build/kext/MarvellAirPort.kext}"
 
+# The comparison this script makes is against the *running* IO80211Controller.
+# macOS 26 renumbered that vtable (V2, out of scope -- docs/PHASE-01-ANALYSIS.md),
+# so on a newer host an otherwise correct 15-targeted bundle fails for the wrong
+# reason.  Hosted runners are now macOS 26 arm64, which cannot hold an x86_64
+# collection either.  Only a macOS 15 x86_64 host gives a meaningful answer.
+HOST_OS="$(sw_vers -productVersion 2>/dev/null || echo unknown)"
+HOST_ARCH="$(uname -m)"
+case "${HOST_OS}" in
+    15.*) ;;
+    *) echo "== skipped: needs a macOS 15 host (this is ${HOST_OS} ${HOST_ARCH})"; exit 0 ;;
+esac
+if [ "${HOST_ARCH}" != "x86_64" ]; then
+    echo "== skipped: needs an x86_64 host (this is ${HOST_OS} ${HOST_ARCH})"
+    exit 0
+fi
+
 if [ ! -d "${BUNDLE}" ]; then
     echo "no bundle at ${BUNDLE}; build it first" >&2
     exit 2

@@ -79,7 +79,12 @@ jobs:
 
   kext:
     name: kext (macOS)
-    runs-on: macos-15
+    # macos-15 runners are retired; the newest image is arm64 and ships a
+    # macOS 26 SDK, so MV_MIN_MACOS pins the artifact's deployment target back
+    # to 15.0 (build-kext.sh already cross-compiles x86_64).
+    runs-on: macos-latest
+    env:
+      MV_MIN_MACOS: "15.0"
     steps:
       - uses: actions/checkout@v7
 
@@ -189,9 +194,11 @@ jobs:
     # create a collection, scripts/ci-link-check.sh reports "skipped" and exits
     # 0; only a real rejection by the linker turns this job red.
     #
-    # macos-15-intel is deliberate: the bundle is x86_64, and the collection
-    # linker refuses a bundle whose architecture the collection cannot hold.
-    runs-on: macos-15-intel
+    # Needs a macOS 15 x86_64 host: the collection linker compares the bundle
+    # against the running IO80211Controller, and macOS 26 renumbered that vtable
+    # (out of scope).  scripts/ci-link-check.sh skips itself elsewhere instead of
+    # failing on a difference that says nothing about the 15 artifact.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
 

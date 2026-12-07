@@ -18,6 +18,11 @@ BUILD="${ROOT}/build/kext"
 BUNDLE="${BUILD}/MarvellAirPort.kext"
 OBJ="${BUILD}/obj"
 NAME="MarvellAirPort"
+# Deployment target of the artifact: the driver is built for macOS 15 (Sequoia)
+# on Intel, so the binary must declare 15.0 even when a newer SDK is the host's
+# default.  A kext whose minos is 26.0 is refused by macOS 15 before any symbol
+# is bound.  CI sets MV_MIN_MACOS; the default keeps local builds unchanged.
+MIN_MACOS="${MV_MIN_MACOS:-15.0}"
 VERBOSE=0
 KEEP_GOING=0
 ALLOW_FW_STUB="${MV_ALLOW_FW_STUB:-0}"
@@ -224,12 +229,12 @@ fi
 # On an Apple silicon runner clang would otherwise default to arm64.
 # -ferror-limit=0 removes clang's default 20-diagnostic cap, so one failed
 # translation unit reports every error it can reach instead of stopping early.
-CFLAGS=(-std=c99 -arch x86_64 -mkernel -O2 -g -fno-builtin -fvisibility=hidden -Wall -Wextra -Werror -ferror-limit=0)
+CFLAGS=(-std=c99 -arch x86_64 -mmacosx-version-min="${MIN_MACOS}" -mkernel -O2 -g -fno-builtin -fvisibility=hidden -Wall -Wextra -Werror -ferror-limit=0)
 # Kernel.framework's own headers are not override-clean and mark the whole
 # IOKit networking family deprecated in favour of DriverKit.  Those warnings are
 # in Apple's headers, cannot be fixed here, and -Werror would turn them into
 # build failures.
-CXXFLAGS=(-std=c++17 -arch x86_64 -fapple-kext -fno-exceptions -fno-rtti -fno-threadsafe-statics
+CXXFLAGS=(-std=c++17 -arch x86_64 -mmacosx-version-min="${MIN_MACOS}" -fapple-kext -fno-exceptions -fno-rtti -fno-threadsafe-statics
           -nostdinc++ -mkernel -O2 -g -fno-builtin -fvisibility=hidden -Wall -Wextra -Werror
           -Wno-inconsistent-missing-override -Wno-deprecated-declarations
           -ferror-limit=0)
@@ -310,11 +315,13 @@ echo "== linking ${NAME}.kext"
 # defaults, and -export_dynamic so the symbol table the collection linker reads
 # survives.
 if [ -n "${KEXT_LIBDIR}" ]; then
-    clang++ -arch x86_64 -mkernel -nostdlib -Xlinker -kext -Xlinker -export_dynamic \
+    clang++ -arch x86_64 -mmacosx-version-min="${MIN_MACOS}" -mkernel -nostdlib \
+        -Xlinker -kext -Xlinker -export_dynamic \
         -o "${BUNDLE}/Contents/MacOS/${NAME}" "${OBJS[@]}" \
         -L"${KEXT_LIBDIR}" -lkmodc++ -lkmod -lcc_kext
 else
-    clang++ -arch x86_64 -mkernel -nostdlib -Xlinker -kext -Xlinker -export_dynamic \
+    clang++ -arch x86_64 -mmacosx-version-min="${MIN_MACOS}" -mkernel -nostdlib \
+        -Xlinker -kext -Xlinker -export_dynamic \
         -o "${BUNDLE}/Contents/MacOS/${NAME}" "${OBJS[@]}"
 fi
 

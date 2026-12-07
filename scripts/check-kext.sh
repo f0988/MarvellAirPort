@@ -23,6 +23,19 @@ echo "== binary"
 file "${BIN}" | tee /tmp/kext-file.txt
 grep -q "kext bundle" /tmp/kext-file.txt || fail "not an MH_KEXT_BUNDLE object"
 
+echo "== deployment target"
+# The loader refuses a kext whose LC_BUILD_VERSION minos is newer than the
+# running macOS, before it looks at a single symbol.  The artifact targets
+# macOS 15 (docs/PHASE-01-ANALYSIS.md section 5), so a newer SDK's default
+# leaking into minos is a release blocker even though the build succeeded.
+MINOS="$(otool -l "${BIN}" | awk '/LC_BUILD_VERSION/ { want=1; next } want && $1 == "minos" { print $2; exit }')"
+[ -n "${MINOS}" ] || fail "no LC_BUILD_VERSION minos in the binary (linked without -mmacosx-version-min)"
+case "${MINOS}" in
+    1[0-5].*|10.*) ;;
+    *) fail "binary minos is ${MINOS}: macOS 15 refuses to load it (build with MV_MIN_MACOS=15.0)" ;;
+esac
+echo "   minos ${MINOS} (x86_64)"
+
 echo "== bundle identifier"
 ID="$(plutil -extract CFBundleIdentifier raw "${BUNDLE}/Contents/Info.plist")"
 echo "   ${ID}"
