@@ -115,6 +115,31 @@ static const uint8_t *firmwareImage(size_t *length)
 }
 
 /*
+ * Substring search for the kernel dialect.  A kext's <string.h> is libkern,
+ * not libc: it declares strlen/strcmp/strncmp but not strstr, so a call to
+ * strstr compiles in a user-space test and fails here with "use of undeclared
+ * identifier".  This is all the class-name check in createInterface() needs.
+ */
+static bool containsSubstring(const char *text, const char *pattern)
+{
+    if (*pattern == '\0') {
+        return true;
+    }
+    for (const char *start = text; *start != '\0'; start++) {
+        const char *t = start;
+        const char *p = pattern;
+        while (*p != '\0' && *t == *p) {
+            t++;
+            p++;
+        }
+        if (*p == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
  * All apple80211 request/response structures start with a version field and
  * are allocated by Apple.  A mismatched version is the cheapest signal that
  * the struct layout we compiled against is not the one we were handed, so it
@@ -447,7 +472,7 @@ void MarvellAirPort::free(void)
  * 只读 config space，不碰硬件：这里比 start() 早，任何寄存器操作都可能踩到
  * 还没映射的 BAR。
  */
-bool MarvellAirPort::probe(IOService *provider, SInt32 *score)
+IOService *MarvellAirPort::probe(IOService *provider, SInt32 *score)
 {
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
     if (pci != NULL) {
@@ -458,8 +483,8 @@ bool MarvellAirPort::probe(IOService *provider, SInt32 *score)
         MV_LOGI("probe: offered a non-PCI provider");
     }
 
-    bool accepted = IO80211Controller::probe(provider, score);
-    MV_LOGI("probe: %s (score %d)", accepted ? "accepted" : "declined",
+    IOService *accepted = IO80211Controller::probe(provider, score);
+    MV_LOGI("probe: %s (score %d)", accepted != NULL ? "accepted" : "declined",
             score ? (int)*score : -1);
     return accepted;
 }
@@ -2264,9 +2289,10 @@ IONetworkInterface *MarvellAirPort::createInterface(void)
     }
     /*
      * Check that the class name contains "IO80211Interface" - this avoids
-     * importing the metaclass symbol while still verifying the type.
+     * importing the metaclass symbol while still verifying the type.  libkern
+     * has no strstr, hence the local helper.
      */
-    if (strstr(className, "IO80211Interface") == NULL) {
+    if (!containsSubstring(className, "IO80211Interface")) {
         MV_LOGE("if: family returned unexpected interface type '%s' (expected "
                 "IO80211Interface); driver cannot use this interface",
                 className);

@@ -153,13 +153,18 @@ public:
     /*
      * PRIVATE: IOService::probe(IOService *, SInt32 *)
      *
+     * IOService::probe() returns the service to probe, not a bool: NULL means
+     * this driver declined the provider, anything else is the match the kernel
+     * goes on to start.  Declaring bool here is a compile error against the
+     * modern SDK ("virtual function 'probe' has a different return type").
+     *
      * Only overridden to log.  "Loaded but no IORegistry instance" has three
      * very different causes (personality never matched, probe declined, or
      * start() failed before its first log), and without a line from probe()
      * they are indistinguishable: init() and start() log, but a candidate
      * that never matches never reaches either.
      */
-    bool probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
+    IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
     void free(void) APPLE_KEXT_OVERRIDE;
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
