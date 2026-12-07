@@ -242,6 +242,48 @@ static mv_station_reason_t station_check_ap(const mv_bss_t *bss,
     return MV_STATION_REASON_NONE;
 }
 
+/* ------------------------------------------------------------------ */
+/* Selection helpers - reduce cyclomatic complexity of station_select */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Check if BSS SSID matches the target SSID.
+ * Hidden APs (empty SSID) can only match if BSSID is pinned.
+ */
+static int station_ssid_matches(const mv_bss_t *bss, const mv_station_t *st)
+{
+    if (bss->ssid_len == 0u)
+        return st->bssid_pinned;
+    
+    return bss->ssid_len == st->ssid_len &&
+           mv_memcmp(bss->ssid, st->ssid, st->ssid_len) == 0;
+}
+
+/*
+ * Check if BSS BSSID matches the pinned BSSID (if any).
+ * Returns 1 if no BSSID is pinned (all match), or if it matches.
+ */
+static int station_bssid_matches(const mv_bss_t *bss, const mv_station_t *st)
+{
+    if (!st->bssid_pinned)
+        return 1;
+    return mv_memcmp(bss->bssid, st->bssid, 6) == 0;
+}
+
+/*
+ * Update best candidate if current BSS has stronger signal.
+ */
+static void station_update_best(const mv_bss_t *bss, int16_t rssi,
+                                const uint8_t *rates, uint8_t rates_len,
+                                const mv_bss_t **best, int16_t *best_rssi,
+                                const uint8_t **best_rates, uint8_t *best_rates_len)
+{
+    *best = bss;
+    *best_rssi = rssi;
+    *best_rates = rates;
+    *best_rates_len = rates_len;
+}
+
 /*
  * Chooses one entry from the scan list and fills the association parameters.
  * Deterministic: an exact SSID match is required, a pinned BSSID is an exact
@@ -273,29 +315,23 @@ static mv_station_reason_t station_select(mv_station_t *st,
         uint8_t rates_len = 0;
         mv_station_reason_t why;
 
-        /*
-         * A hidden AP reports an empty SSID.  It can only be matched when
-         * the caller pinned its BSSID: without that there is no way to tell
-         * it apart from any other hidden network.  The association then
-         * uses the requested SSID, which is what the AP expects.
-         */
-        if (bss->ssid_len == 0u) {
-            if (!st->bssid_pinned)
-                continue;
-        } else if (bss->ssid_len != st->ssid_len ||
-                   mv_memcmp(bss->ssid, st->ssid, st->ssid_len) != 0) {
+        /* Filter: SSID must match (hidden APs need pinned BSSID) */
+        if (!station_ssid_matches(bss, st))
             continue;
-        }
+        
         ssid_matches++;
 
-        if (st->bssid_pinned) {
-            if (mv_memcmp(bss->bssid, st->bssid, 6) != 0)
-                continue;
+        /* Filter: BSSID must match (if pinned) */
+        if (!station_bssid_matches(bss, st))
+            continue;
+        
+        if (st->bssid_pinned)
             pinned_seen = 1;
-        }
 
+        /* Check AP capabilities and supported rates */
         why = station_check_ap(bss, &rates, &rates_len);
         if (why != MV_STATION_REASON_NONE) {
+            /* Track the best refusal reason */
             if (!refused_seen || bss->rssi > refused_rssi) {
                 refused_seen = 1;
                 refused_rssi = bss->rssi;
@@ -303,11 +339,11 @@ static mv_station_reason_t station_select(mv_station_t *st,
             }
             continue;
         }
+        
+        /* Select AP with strongest signal */
         if (best == NULL || bss->rssi > best_rssi) {
-            best = bss;
-            best_rssi = bss->rssi;
-            best_rates = rates;
-            best_rates_len = rates_len;
+            station_update_best(bss, bss->rssi, rates, rates_len,
+                              &best, &best_rssi, &best_rates, &best_rates_len);
         }
     }
 

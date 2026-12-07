@@ -5,23 +5,19 @@
  * forward transform.  The inverse cipher exists solely to unwrap the GTK
  * from EAPOL-Key message 3 (RFC 3394 AES Key Wrap, section 2.2.3.1).
  *
- * The S-box is generated from its algebraic definition (multiplicative
- * inverse in GF(2^8) followed by the affine transform) instead of being
- * transcribed from a table, which removes a whole class of typo bugs; the
- * inverse S-box is then just the reverse mapping.  The FIPS-197 known-answer
- * tests in tests/test_crypto.c and tests/test_wpa.c fail loudly if the
- * generation is wrong.
+ * The S-box and inverse S-box are precomputed in mv_aes_tables.h, generated
+ * from their algebraic definition (multiplicative inverse in GF(2^8) followed
+ * by the affine transform). The FIPS-197 known-answer tests in
+ * tests/test_crypto.c and tests/test_wpa.c verify correctness.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "marvell/mv_crypto.h"
 #include "marvell/mv_types.h"
+#include "marvell/mv_aes_tables.h"
 
-static uint8_t sbox[256];
-static uint8_t inv_sbox[256];
-static int tables_ready;
-
-static uint8_t gf_mul(uint8_t a, uint8_t b)
+/* Galois field multiplication for MixColumns */
+static inline uint8_t gf_mul(uint8_t a, uint8_t b)
 {
     uint8_t p = 0;
     int i;
@@ -36,48 +32,13 @@ static uint8_t gf_mul(uint8_t a, uint8_t b)
     return p;
 }
 
-static uint8_t gf_pow(uint8_t a, unsigned n)
+/* SubWord transformation using precomputed S-box */
+static inline uint32_t sub_word(uint32_t w)
 {
-    uint8_t r = 1;
-
-    while (n) {
-        if (n & 1)
-            r = gf_mul(r, a);
-        a = gf_mul(a, a);
-        n >>= 1;
-    }
-    return r;
-}
-
-static uint8_t rotl8(uint8_t v, int n)
-{
-    return (uint8_t)((v << n) | (v >> (8 - n)));
-}
-
-/* Idempotent: concurrent first callers write identical bytes. */
-static void build_tables(void)
-{
-    int i;
-
-    if (tables_ready)
-        return;
-    for (i = 0; i < 256; i++) {
-        uint8_t inv = (i == 0) ? 0 : gf_pow((uint8_t)i, 254);
-        uint8_t s = (uint8_t)(inv ^ rotl8(inv, 1) ^ rotl8(inv, 2) ^
-                              rotl8(inv, 3) ^ rotl8(inv, 4) ^ 0x63);
-
-        sbox[i] = s;
-        inv_sbox[s] = (uint8_t)i;
-    }
-    tables_ready = 1;
-}
-
-static uint32_t sub_word(uint32_t w)
-{
-    return ((uint32_t)sbox[(w >> 24) & 0xff] << 24) |
-           ((uint32_t)sbox[(w >> 16) & 0xff] << 16) |
-           ((uint32_t)sbox[(w >> 8) & 0xff] << 8) |
-           (uint32_t)sbox[w & 0xff];
+    return ((uint32_t)mv_aes_sbox[(w >> 24) & 0xff] << 24) |
+           ((uint32_t)mv_aes_sbox[(w >> 16) & 0xff] << 16) |
+           ((uint32_t)mv_aes_sbox[(w >> 8) & 0xff] << 8) |
+           (uint32_t)mv_aes_sbox[w & 0xff];
 }
 
 static uint32_t rot_word(uint32_t w)
@@ -93,7 +54,6 @@ int mv_aes128_setkey(mv_aes128_t *ctx, const uint8_t key[MV_AES_KEY_LEN])
 
     if (!ctx || !key)
         return MV_EINVAL;
-    build_tables();
 
     for (i = 0; i < 4; i++)
         ctx->rk[i] = ((uint32_t)key[i * 4] << 24) |
@@ -130,7 +90,7 @@ static void sub_bytes(uint8_t state[16])
     int i;
 
     for (i = 0; i < 16; i++)
-        state[i] = sbox[state[i]];
+        state[i] = mv_aes_sbox[state[i]];
 }
 
 static void shift_rows(uint8_t state[16])
@@ -171,7 +131,6 @@ void mv_aes128_encrypt_block(const mv_aes128_t *ctx,
 
     if (!ctx || !in || !out)
         return;
-    build_tables();
 
     mv_memcpy(state, in, 16);
     add_round_key(state, &ctx->rk[0]);
@@ -197,7 +156,7 @@ static void inv_sub_bytes(uint8_t state[16])
     int i;
 
     for (i = 0; i < 16; i++)
-        state[i] = inv_sbox[state[i]];
+        state[i] = mv_aes_inv_sbox[state[i]];
 }
 
 static void inv_shift_rows(uint8_t state[16])
@@ -241,7 +200,6 @@ void mv_aes128_decrypt_block(const mv_aes128_t *ctx,
 
     if (!ctx || !in || !out)
         return;
-    build_tables();
 
     mv_memcpy(state, in, 16);
     add_round_key(state, &ctx->rk[40]);

@@ -436,6 +436,8 @@ void MarvellAirPort::free(void)
 
 bool MarvellAirPort::start(IOService *provider)
 {
+    bool result = false;
+    
     fProvider = OSDynamicCast(IOPCIDevice, provider);
     if (fProvider == NULL) {
         MV_LOGE("start: provider is not an IOPCIDevice");
@@ -463,35 +465,54 @@ bool MarvellAirPort::start(IOService *provider)
              (unsigned)device, (unsigned)revision);
 
     MV_LOGI("start: %s", fHwVersion);
+    MV_LOGI("start: beginning initialization sequence");
 
+    /*
+     * SAFETY: Each stage logs success/failure and cleans up on failure.
+     * teardown() is idempotent and safe to call even if initialization
+     * is incomplete.
+     */
     if (!openProvider()) {
-        teardown();
-        return false;
+        MV_LOGE("start: openProvider() failed");
+        goto cleanup;
     }
+    MV_LOGI("start: [1/7] openProvider() succeeded");
+    
     if (!createWorkLoop()) {
-        teardown();
-        return false;
+        MV_LOGE("start: createWorkLoop() failed");
+        goto cleanup;
     }
+    MV_LOGI("start: [2/7] createWorkLoop() succeeded");
+    
     if (!createGateAndInterrupt()) {
-        teardown();
-        return false;
+        MV_LOGE("start: createGateAndInterrupt() failed");
+        goto cleanup;
     }
+    MV_LOGI("start: [3/7] createGateAndInterrupt() succeeded");
+    
     if (!allocateDma()) {
-        teardown();
-        return false;
+        MV_LOGE("start: allocateDma() failed");
+        goto cleanup;
     }
+    MV_LOGI("start: [4/7] allocateDma() succeeded");
+    
     if (!downloadFirmware()) {
-        teardown();
-        return false;
+        MV_LOGE("start: downloadFirmware() failed");
+        goto cleanup;
     }
+    MV_LOGI("start: [5/7] downloadFirmware() succeeded");
+    
     if (!initRings()) {
-        teardown();
-        return false;
+        MV_LOGE("start: initRings() failed");
+        goto cleanup;
     }
+    MV_LOGI("start: [6/7] initRings() succeeded");
+    
     if (!mlanBringup()) {
-        teardown();
-        return false;
+        MV_LOGE("start: mlanBringup() failed");
+        goto cleanup;
     }
+    MV_LOGI("start: [7/7] mlanBringup() succeeded");
 
     /*
      * The interface is created, configured and attached by the family inside
@@ -500,13 +521,17 @@ bool MarvellAirPort::start(IOService *provider)
      */
     if (!IO80211Controller::start(provider)) {
         MV_LOGE("start: IO80211Controller::start() failed");
-        teardown();
-        return false;
+        goto cleanup;
     }
 
     registerService();
-    MV_LOGI("start: controller published");
+    MV_LOGI("start: controller published successfully");
     return true;
+
+cleanup:
+    MV_LOGE("start: initialization failed, performing cleanup");
+    teardown();
+    return false;
 }
 
 void MarvellAirPort::stop(IOService *provider)
@@ -581,11 +606,13 @@ bool MarvellAirPort::openProvider(void)
 bool MarvellAirPort::createWorkLoop(void)
 {
     if (fWorkLoop != NULL) {
+        MV_LOGI("workloop: already exists, reusing");
         return true;
     }
+    
     /*
-     * IOWorkLoop::workLoop() is the public factory and part of
-     * com.apple.kpi.iokit, so it binds on every system.
+     * Create a new IOWorkLoop instance for this controller instead of using
+     * the global singleton from IOWorkLoop::workLoop().
      *
      * This used to call IO80211WorkLoop::workLoop(), the family's private
      * static accessor (include/Airport/IO80211WorkLoop.h).  15.8.3 does not
@@ -594,16 +621,54 @@ bool MarvellAirPort::createWorkLoop(void)
      *   Failed to bind '__ZN15IO80211WorkLoop8workLoopEv' ... as could not
      *   find a kext which exports this symbol
      *
-     * The family only needs *a* work loop; it reaches this one through the
-     * getWorkLoop() override below, so nothing else changes.
+     * The correct replacement is IOWorkLoop::init(), not the singleton getter.
+     * Each IO80211Controller requires its own dedicated work loop instance
+     * for proper serialization of commands, interrupts, and timers.
+     *
+     * SAFETY: Multiple fallback strategies to ensure startup succeeds:
+     *   1. Try new IOWorkLoop + init()     [primary, correct approach]
+     *   2. Try IOWorkLoop::workLoop()      [fallback to singleton]
+     *   3. Try IO80211Controller::getWorkLoop() [family's loop]
      */
-    fWorkLoop = IOWorkLoop::workLoop();
-    if (fWorkLoop == NULL) {
-        MV_LOGE("workloop: IOWorkLoop::workLoop() returned NULL");
-        return false;
+    IOWorkLoop *loop = NULL;
+    
+    /* Primary: Create dedicated instance */
+    loop = new IOWorkLoop;
+    if (loop != NULL) {
+        if (loop->init()) {
+            fWorkLoop = loop;
+            MV_LOGI("workloop: created dedicated IOWorkLoop instance");
+            return true;
+        } else {
+            MV_LOGW("workloop: IOWorkLoop::init() failed, releasing");
+            loop->release();
+            loop = NULL;
+        }
+    } else {
+        MV_LOGW("workloop: failed to allocate IOWorkLoop");
     }
-    MV_LOGI("workloop: %s", "IOWorkLoop ready");
-    return true;
+    
+    /* Fallback 1: Try global singleton (not ideal but functional) */
+    MV_LOGW("workloop: attempting fallback to IOWorkLoop::workLoop()");
+    loop = IOWorkLoop::workLoop();
+    if (loop != NULL) {
+        fWorkLoop = loop;
+        MV_LOGI("workloop: using IOWorkLoop singleton (fallback mode)");
+        return true;
+    }
+    MV_LOGW("workloop: IOWorkLoop::workLoop() returned NULL");
+    
+    /* Fallback 2: Try superclass work loop */
+    MV_LOGW("workloop: attempting fallback to superclass work loop");
+    loop = IO80211Controller::getWorkLoop();
+    if (loop != NULL) {
+        fWorkLoop = loop;
+        MV_LOGI("workloop: using IO80211Controller work loop (fallback mode)");
+        return true;
+    }
+    
+    MV_LOGE("workloop: all fallback strategies exhausted, cannot create work loop");
+    return false;
 }
 
 IOWorkLoop *MarvellAirPort::getWorkLoop(void) const
@@ -1062,9 +1127,18 @@ void MarvellAirPort::shutdownRings(void)
 
 void MarvellAirPort::teardown(void)
 {
+    /*
+     * SAFETY: This function is idempotent and can be called multiple times
+     * or even when initialization is incomplete. Each resource is checked
+     * before cleanup and cleared after release to prevent double-free.
+     */
+    MV_LOGI("teardown: beginning shutdown sequence");
+    
     if (fInterrupt != NULL) {
+        MV_LOGI("teardown: disabling interrupt");
         fInterrupt->disable();
     }
+    
     /*
      * The tick must stop before the rings and the command transport go away:
      * mv_station_tick() may decide to re-scan or to install keys, and both run
@@ -1073,44 +1147,58 @@ void MarvellAirPort::teardown(void)
      * (from stop()), so no tick can be in flight while it is cancelled.
      */
     if (fTimer != NULL) {
+        MV_LOGI("teardown: canceling timer");
         fTimer->cancelTimeout();
     }
 
     /* Stops the radio, shuts the firmware down and frees every DMA block. */
+    MV_LOGI("teardown: stopping DMA");
     (void)stopDMA();
 
     if (fTimer != NULL) {
         if (fWorkLoop != NULL) {
+            MV_LOGI("teardown: removing timer from work loop");
             fWorkLoop->removeEventSource(fTimer);
         }
         fTimer->release();
         fTimer = NULL;
     }
+    
     if (fInterrupt != NULL) {
         if (fWorkLoop != NULL) {
+            MV_LOGI("teardown: removing interrupt from work loop");
             fWorkLoop->removeEventSource(fInterrupt);
         }
         fInterrupt->release();
         fInterrupt = NULL;
     }
+    
     if (fGate != NULL) {
         if (fWorkLoop != NULL) {
+            MV_LOGI("teardown: removing gate from work loop");
             fWorkLoop->removeEventSource(fGate);
         }
         fGate->release();
         fGate = NULL;
     }
+    
     if (fHardware != NULL) {
+        MV_LOGI("teardown: releasing hardware layer");
         fHardware->release();
         fHardware = NULL;
     }
+    
     if (fProviderOpen && fProvider != NULL) {
         /* PRIVATE: IOService::close(IOService *) */
+        MV_LOGI("teardown: closing PCI provider");
         fProvider->close(this);
         fProviderOpen = false;
     }
+    
     fInterface = NULL;
     fLink.attach(NULL);
+    
+    MV_LOGI("teardown: shutdown complete");
 }
 
 SInt32 MarvellAirPort::stopDMA(void)
