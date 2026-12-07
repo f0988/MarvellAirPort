@@ -84,6 +84,7 @@ not acceptable for this project).
 |---|---|---|
 | kext does not appear in `kmutil showloaded` | unresolved private symbol, wrong `OSBundleLibraries`, SIP/AMFI refusal | `log show` for "kext load" errors; `kmutil showloaded --list-only` |
 | loads, no personality matched | `IOPCIPrimaryMatch`/`IOProbeScore`, or the card is not 11ab:2b38 | `ioreg -p IOService -n IOPCIDevice` |
+| `probe: offered PCI ffff:ffff`, `probe: accepted`, then `start: refusing to drive ffff:ffff` | the live config-space read failed (D3cold, link down, or a protected config space) — not a wrong ID. Since 2026-12-07 the identity comes from the `vendor-id`/`device-id` properties (the same enumeration snapshot the personality matched); the live read only corroborates it | the `probe:`/`start:` lines in `log show`, plus `ioreg` for the properties |
 | attaches, no interface | `createInterface`/`attachInterface` failed, or the family rejected the class | our own `start()` log lines |
 | interface exists, Settings empty | `apple80211Request` convention or the scan cache never filled | `"is neither SIOCGA80211"` lines |
 | scans, join fails at assoc | capability/rate TLVs, or the firmware rejected the channel | association status code in the log |

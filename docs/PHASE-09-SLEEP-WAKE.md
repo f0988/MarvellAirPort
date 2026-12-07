@@ -48,7 +48,11 @@ On `setPowerState(kIOPMPowerStateOff)`:
 
 On `setPowerState(kIOPMPowerStateOn)`:
 1. Ask the provider for D0, `setMemoryEnable(true)`, `setBusMasterEnable(true)`.
-2. Re-check the device identity (config space must still be `11ab:2b38`).
+2. Re-check the device identity (`vendor-id`/`device-id` must still be
+   `11ab:2b38`) **and** that config space answers again: after sleep a live
+   `configRead16()` returning all-ones means the device did not come back, which
+   is the case this check exists for. The identity itself never comes from that
+   read (see `src/kext/README.md`, bring-up step 1).
 3. **Read back the firmware readiness cookie.** If `0xC44` no longer reports
    `0xFEDCBA00`, the firmware did not survive: fall back to strategy B rather
    than pretending.

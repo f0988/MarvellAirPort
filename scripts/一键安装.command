@@ -529,6 +529,8 @@ verify_started() {
             warn "kext 已收进内核集合，但 IORegistry 里没有 ${io_class} 实例。"
             note "分三层看：完全没有 probe 日志 = personality 没匹配上（卡不在或匹配串不对）；"
             note "probe: declined = 匹配上了但被拒；probe: accepted 之后没有 start 日志 = start() 之前就失败。"
+            note "probe 里 config space 读回 ffff:ffff、而 ioreg 里是 <ab110000>/<382b0000> = 活体"
+            note "config space 读不通（D3cold/链路断开/配置空间受保护），不是卡不对；身份以 IORegistry 属性为准。"
             if [ "${NEED_REBOOT:-0}" = 1 ]; then
                 note "注意：本次装的二进制还没运行过（旧实例卸不掉），先重启再判断。"
             else

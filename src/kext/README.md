@@ -35,9 +35,19 @@ Generated at build time (not in the repository):
 
 The order is fixed by `docs/ARCHITECTURE.md` and enforced by `start()`:
 
-1. **PCI.** Validate `kIOPCIConfigVendorID`/`kIOPCIConfigDeviceID` = `0x11ab`/
-   `0x2b38`, read the revision, `open()` the provider, enable memory/IO decoding
-   and bus mastering, ask the power domain for `kIOPMPowerOn`, map **BAR2**.
+1. **PCI.** Validate the identity = `0x11ab`/`0x2b38` and read the revision
+   **from the `vendor-id`/`device-id`/`revision-id` IORegistry properties**, not
+   from a live config-space read: `IOPCIDevice::configRead16()` goes through
+   `configAccess()` and returns all-ones when the device cannot be reached
+   (D3cold, link down, protected config space), which says "this read failed",
+   not "this is another card". The properties are the enumeration snapshot
+   (`nub->savedConfig[]`) that `IOPCIPrimaryMatch` was compared against, so
+   they cannot disagree with the personality that matched. The live read still
+   runs, but only corroborates: a disagreeing all-ones value is logged
+   (`start: config space reads …`) and does not fail the check. Then
+   `open()` the provider, enable memory/IO decoding and bus mastering, ask the
+   power domain for `kIOPMPowerOn` (and log whether config space answers
+   afterwards), map **BAR2**.
 2. **Firmware.** `mv_fw_download()` → `mv_fw_wait_ready()`
    (`src/core/mv_fwdl.c`; the download allocates its own DMA buffer through
    `mv_hw_dma_alloc`, so the kext's DMA callbacks are already live).

@@ -20,6 +20,10 @@
 #include "MarvellAirPort.hpp"
 
 #include <IOKit/IOLib.h>
+/* OSData: the PCI identity properties are OSData and are read byte-wise
+ * (pciIdentityProperty()).  IOKit headers usually pull this in, but the
+ * property read is the only thing here that needs the class itself. */
+#include <libkern/c++/OSData.h>
 #include <IOKit/network/IOOutputQueue.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPowerConnection.h>
@@ -112,6 +116,41 @@ static const uint8_t *firmwareImage(size_t *length)
     }
     *length = (size_t)mv_fw_8897_bin_len;
     return mv_fw_8897_bin;
+}
+
+/*
+ * 读 IORegistry 里的 PCI 身份属性（vendor-id / device-id / revision-id）。
+ *
+ * 这才是 personality 匹配时用的那份身份证：IOPCIBridge::pciMatchNub 比较的是
+ * nub->savedConfig[]，即枚举时抓下来的 config space 快照，同一份数据被发布成
+ * 这三个属性（ioreg 里 vendor 0x11ab 显示为 <ab110000>，小端）。
+ *
+ * 不能用 configRead16() 代替：IOPCIDevice::configAccess() 在设备不可达时会
+ * 直接返回全 1（0xFFFF / 0xFFFFFFFF），典型原因是 D3cold、链路断开或配置空间
+ * 被 protectDevice() 保护住。把"读不到"当成"ID 不对"会把内核已经匹配上的卡
+ * 拒掉——2026-12-07 那次安装正是如此（probe: offered PCI ffff:ffff）。
+ *
+ * 值按小端逐字节拼低 16 位；长度不足或属性缺失返回 false。
+ */
+static bool pciIdentityProperty(IORegistryEntry *entry, const char *key,
+                                uint16_t *value)
+{
+    OSData *data;
+    const uint8_t *bytes;
+
+    if (entry == NULL || value == NULL) {
+        return false;
+    }
+    data = OSDynamicCast(OSData, entry->getProperty(key));
+    if (data == NULL || data->getLength() < sizeof(uint16_t)) {
+        return false;
+    }
+    bytes = (const uint8_t *)data->getBytesNoCopy();
+    if (bytes == NULL) {
+        return false;
+    }
+    *value = (uint16_t)((uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8));
+    return true;
 }
 
 /*
@@ -476,9 +515,25 @@ IOService *MarvellAirPort::probe(IOService *provider, SInt32 *score)
 {
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
     if (pci != NULL) {
-        MV_LOGI("probe: offered PCI %04x:%04x",
-                (unsigned)pci->configRead16(kIOPCIConfigVendorID),
-                (unsigned)pci->configRead16(kIOPCIConfigDeviceID));
+        uint16_t propVendor = 0;
+        uint16_t propDevice = 0;
+        bool haveProp = pciIdentityProperty(pci, "vendor-id", &propVendor) &&
+                        pciIdentityProperty(pci, "device-id", &propDevice);
+
+        /*
+         * 两套 ID 一起打：config space 读不通时是 ffff:ffff，属性仍是枚举时的
+         * 真值。两者不一致本身就说明活体访问这条路不可用，而不是卡不对。
+         */
+        if (haveProp) {
+            MV_LOGI("probe: offered PCI %04x:%04x (config space), %04x:%04x (IORegistry)",
+                    (unsigned)pci->configRead16(kIOPCIConfigVendorID),
+                    (unsigned)pci->configRead16(kIOPCIConfigDeviceID),
+                    (unsigned)propVendor, (unsigned)propDevice);
+        } else {
+            MV_LOGI("probe: offered PCI %04x:%04x (config space); no vendor-id/device-id property",
+                    (unsigned)pci->configRead16(kIOPCIConfigVendorID),
+                    (unsigned)pci->configRead16(kIOPCIConfigDeviceID));
+        }
     } else {
         MV_LOGI("probe: offered a non-PCI provider");
     }
@@ -501,9 +556,36 @@ bool MarvellAirPort::start(IOService *provider)
      * Info.plist already matched this device, but a wrong IOPCIPrimaryMatch
      * would attach us to the wrong card and then program registers with
      * unknown meaning, so verify before touching anything.
+     *
+     * 判据是 IORegistry 里的 vendor-id/device-id（枚举快照，也就是 personality
+     * 匹配时比较的那一份），不是活体 config space 读：configRead16() 在设备
+     * 不可达时返回 0xFFFF，代表"这次读不到"，不代表"这块卡不对"。2026-12-07
+     * 的安装日志里 probe 已经 accepted（快照 ID 正确），start() 却因为活体读
+     * 回 ffff:ffff 而拒绝，从来没有走到第一个寄存器。活体读现在只作佐证：
+     * 读得通且与属性不一致时才怀疑，读不通只记一条 warn。
      */
-    uint16_t vendor = fProvider->configRead16(kIOPCIConfigVendorID);
-    uint16_t device = fProvider->configRead16(kIOPCIConfigDeviceID);
+    uint16_t vendor = 0;
+    uint16_t device = 0;
+    uint16_t revision = 0;
+    bool haveVendor = pciIdentityProperty(fProvider, "vendor-id", &vendor);
+    bool haveDevice = pciIdentityProperty(fProvider, "device-id", &device);
+    bool haveRevision = pciIdentityProperty(fProvider, "revision-id", &revision);
+    uint16_t liveVendor = fProvider->configRead16(kIOPCIConfigVendorID);
+    uint16_t liveDevice = fProvider->configRead16(kIOPCIConfigDeviceID);
+
+    if (!haveVendor || !haveDevice) {
+        /* 属性缺失（很老的平台）：只能退回活体读，全 1 仍视为不可用。 */
+        vendor = liveVendor;
+        device = liveDevice;
+        haveVendor = haveDevice = (vendor != 0xffff) && (device != 0xffff);
+    }
+    if (!haveVendor || !haveDevice) {
+        MV_LOGE("start: PCI identity unavailable: no vendor-id/device-id "
+                "property and config space reads %04x:%04x",
+                (unsigned)liveVendor, (unsigned)liveDevice);
+        fProvider = NULL;
+        return false;
+    }
     if (vendor != MV_PCI_VENDOR_MARVELL || device != MV_PCI_DEVICE_8897) {
         MV_LOGE("start: refusing to drive %04x:%04x (expected %04x:%04x)",
                 (unsigned)vendor, (unsigned)device,
@@ -511,8 +593,17 @@ bool MarvellAirPort::start(IOService *provider)
         fProvider = NULL;
         return false;
     }
-
-    uint8_t revision = fProvider->configRead8(kIOPCIConfigRevisionID);
+    if (liveVendor != vendor || liveDevice != device) {
+        MV_LOGW("start: config space reads %04x:%04x while the IORegistry says "
+                "%04x:%04x; the device is not answering config reads right now "
+                "(D3cold, link down, or a protected config space). Continuing on "
+                "the IORegistry identity, which is what the personality matched.",
+                (unsigned)liveVendor, (unsigned)liveDevice,
+                (unsigned)vendor, (unsigned)device);
+    }
+    if (!haveRevision) {
+        revision = fProvider->configRead8(kIOPCIConfigRevisionID);
+    }
     snprintf(fHwVersion, sizeof(fHwVersion),
              "Marvell 88W8897 (PCI %04x:%04x rev %02x)", (unsigned)vendor,
              (unsigned)device, (unsigned)revision);
@@ -661,6 +752,26 @@ bool MarvellAirPort::openProvider(void)
     if (powerResult != kIOReturnSuccess) {
         MV_LOGW("start: requestPowerDomainState returned %#x; continuing",
                 (unsigned)powerResult);
+    }
+
+    /*
+     * 电源域刚被要求上电，再看一眼 config space。start() 里读到全 1 时，这一行
+     * 能区分"D3cold 且已经救回来"和"这块卡根本不理 config 读"；后者接下来会在
+     * BAR2 的第一次寄存器访问上暴露（寄存器访问不走 configAccess）。
+     */
+    {
+        uint16_t cfgVendor = fProvider->configRead16(kIOPCIConfigVendorID);
+        uint16_t cfgDevice = fProvider->configRead16(kIOPCIConfigDeviceID);
+
+        if (cfgVendor == 0xffff && cfgDevice == 0xffff) {
+            MV_LOGW("openProvider: config space still reads ffff:ffff after the "
+                    "power domain was asked for kIOPMPowerOn; the BAR%d register "
+                    "access will show whether the device is reachable",
+                    (int)MV_BAR_REGISTERS);
+        } else {
+            MV_LOGI("openProvider: config space now reads %04x:%04x",
+                    (unsigned)cfgVendor, (unsigned)cfgDevice);
+        }
     }
 
     fHardware = new MVPCIHardware;
