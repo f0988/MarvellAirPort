@@ -1,8 +1,8 @@
 name: build
 
-# Build-only workflow: every job compiles the project and nothing more.  The
-# unit tests, the sanitizer run, the kext surface checks and the kernel
-# collection link check are intentionally left out of CI.
+# One job, one build: this workflow only compiles the project.  Nothing here
+# verifies the result -- no unit tests, no self-tests, no structural or link
+# checks -- and the artifact uploads exist only to hand the built kext over.
 on:
   push:
     branches: [main]
@@ -14,55 +14,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  core:
-    name: portable core (build)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Configure (gcc, -Werror)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-
-      - name: Build
-        run: cmake --build build --parallel
-
-      - name: Build (clang, sanitizers)
-        run: >
-          cmake -S . -B build-asan
-          -DCMAKE_C_COMPILER=clang
-          -DCMAKE_BUILD_TYPE=Debug
-          -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-          && cmake --build build-asan --parallel
-
-      - name: Freestanding compile check
-        # The kext cannot include libc headers.  Compiling every core file
-        # without MV_HOST_TEST proves the freestanding branches still compile.
-        run: |
-          set -e
-          mkdir -p build-freestanding
-          for f in src/core/*.c src/crypto/*.c; do
-            gcc -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes \
-                -Wstrict-prototypes -Iinclude -c "$f" \
-                -o "build-freestanding/$(basename "${f%.c}").o"
-          done
-
-  kext:
-    name: kext (macOS, build)
-    # macos-15 runners are retired; the newest image is arm64 and ships a
-    # macOS 26 SDK, so MV_MIN_MACOS pins the artifact's deployment target back
-    # to 15.0 (build-kext.sh already cross-compiles x86_64).
+  build:
+    name: build
+    # One job on one runner: macos-latest has clang and Xcode, and it is the
+    # only place the kext can be built (there is no macOS SDK on the
+    # development host).  The portable core builds there too, so a single
+    # `cmake --build` covers everything that has to compile.
     runs-on: macos-latest
     env:
+      # The kext is built for macOS 15 on Intel; macos-latest is arm64 with a
+      # macOS 26 SDK, so pin the deployment target back to 15.0 (build-kext.sh
+      # already cross-compiles x86_64).
       MV_MIN_MACOS: "15.0"
+      # A checkout without the vendor image still has to compile: link the
+      # zero-length stub instead of failing.  The artifact name says which one.
+      MV_ALLOW_FW_STUB: "1"
     steps:
       - uses: actions/checkout@v7
 
       - name: Show toolchain
         run: |
+          cmake --version
+          clang --version
           sw_vers
           xcodebuild -version
-          clang++ --version
 
       - name: Fetch vendor firmware (best effort)
         id: fw
@@ -111,16 +86,20 @@ jobs:
           fi
           echo "have=1" >> "${GITHUB_OUTPUT}"
 
+      # Compile only.  No test, no self-test, no structural or link check.
+      #   * the portable core, libc-backed (mvcore, MV_HOST_TEST=1)
+      #   * mv_fwinfo and mv_tests, i.e. the core links into real executables
+      #   * the kernel extension, built by build-kext.sh
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build portable core
+        run: cmake --build build --parallel
+
       - name: Build kernel extension
         # --keep-going compiles every source even after a failure, and the
-        # script passes -ferror-limit=0 to clang, so one CI run lists all
+        # script passes -ferror-limit=0 to clang, so one run lists all
         # diagnostics instead of stopping at the first broken translation unit.
-        #
-        # MV_ALLOW_FW_STUB: if the fetch step above could not produce the image,
-        # link the zero-length stub instead of failing, so the compile and link
-        # checks still run.  The artifact name below says which one was linked.
-        env:
-          MV_ALLOW_FW_STUB: "1"
         run: bash scripts/build-kext.sh --keep-going
 
       - name: Upload kext (with firmware)
