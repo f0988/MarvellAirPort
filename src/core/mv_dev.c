@@ -194,8 +194,10 @@ mv_status_t mv_dev_send(mv_dev_t *dev, uint16_t cmd,
     st = mv_hw_read32(dev->hw, MV_REG_HOST_INT_STATUS, &status);
     if (st != MV_OK)
         return st;
-    if ((status & MV_HOST_INTR_MASK) != 0) {
-        st = mv_dev_ack_int(dev, status);
+    if ((status & MV_HOST_INTR_CMD_DONE) != 0) {
+        /* Leave RX/TX/event bits to the interrupt handler; only a stale
+         * command completion would be mistaken for this command's. */
+        st = mv_dev_ack_int(dev, MV_HOST_INTR_CMD_DONE);
         if (st != MV_OK)
             return st;
     }
@@ -209,24 +211,31 @@ mv_status_t mv_dev_send(mv_dev_t *dev, uint16_t cmd,
     st = mv_dev_wait_int(dev, MV_HOST_INTR_CMD_DONE, dev->timeout_ms, &status);
     if (st == MV_ETIMEDOUT) {
         dev->stats.cmd_timeouts++;
+        /* A late completion would otherwise keep the level-triggered line
+         * asserted with no command left to consume it. */
+        mv_dev_ack_int(dev, MV_HOST_INTR_CMD_DONE);
         return MV_ETIMEDOUT;
     }
     if (st != MV_OK)
         return st;
 
-    st = mv_hw_read32(dev->hw, MV_REG_CMD_SIZE, &rx_len);
-    if (st != MV_OK)
-        return st;
+    /*
+     * The response length lives in the interface header the firmware wrote
+     * into the response buffer, not in CMD_SIZE: that register still holds
+     * the length the host wrote for this command.  Linux reads the same
+     * le16 from skb->data (mwifiex_pcie_process_cmd_complete()).
+     */
+    rx_len = mv_intf_hdr_len(dev->rsp_buf);
 
     if (rx_len < (uint32_t)MV_INTF_HDR_LEN + MV_CMD_HDR_LEN ||
         rx_len > dev->rsp_cap) {
         dev->stats.bad_responses++;
-        mv_dev_ack_int(dev, status);
+        mv_dev_ack_int(dev, MV_HOST_INTR_CMD_DONE);
         mv_dev_release_rsp(dev);
         return MV_EBADMSG;
     }
 
-    st = mv_dev_ack_int(dev, status);
+    st = mv_dev_ack_int(dev, MV_HOST_INTR_CMD_DONE);
     if (st != MV_OK)
         return st;
 

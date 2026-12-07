@@ -560,12 +560,34 @@ bool MarvellAirPort::start(IOService *provider)
         goto cleanup;
     }
     MV_LOGI("start: [6/7] initRings() succeeded");
-    
+
+    /*
+     * Unmask the firmware's status sources before the first command: the
+     * bring-up path polls HOST_INT_STATUS instead of taking interrupts, and
+     * on this part the mask also gates those status bits.  The IOKit event
+     * source stays disabled until the station exists (below).
+     */
+    if (mv_fw_enable_host_int(fHardware->hw()) != MV_OK) {
+        MV_LOGE("start: could not unmask the firmware host interrupts");
+        goto cleanup;
+    }
+
     if (!mlanBringup()) {
         MV_LOGE("start: mlanBringup() failed");
         goto cleanup;
     }
     MV_LOGI("start: [7/7] mlanBringup() succeeded");
+
+    /*
+     * Now that the rings and the station exist, let the IOKit event source
+     * deliver.  The firmware mask is already up, so any event that arrived
+     * during bring-up is still latched and will be drained here.
+     */
+    if (!enableFirmwareInterrupts()) {
+        MV_LOGE("start: enableFirmwareInterrupts() failed");
+        goto cleanup;
+    }
+    MV_LOGI("start: host interrupts unmasked");
 
     /*
      * The interface is created, configured and attached by the family inside
@@ -929,12 +951,55 @@ bool MarvellAirPort::downloadFirmware(void)
         return false;
     }
 
+    /*
+     * Linux mwifiex_dnld_fw() checks two things before it downloads anything:
+     * whether the firmware is already running, and whether this function is
+     * the one that won the right to download it.  Without those checks a
+     * card that booted with live firmware will answer the command-size
+     * register with something that is not a download request, and the host
+     * will feed a bogus block to a boot helper that is not listening.
+     */
+    const mv_hw_t *hw = fHardware->hw();
+    uint32_t fwStatus = 0;
+    int alreadyReady = 0;
+
+    mv_status_t status = mv_fw_check_state(hw, &fwStatus, &alreadyReady);
+    if (status != MV_OK) {
+        MV_LOGE("fw: cannot read the firmware state (%d)", (int)status);
+        return false;
+    }
+
+    if (alreadyReady) {
+        MV_LOGI("fw: firmware already running (status %#x); skipping download",
+                (unsigned)fwStatus);
+        return true;
+    }
+
+    if (fwStatus != 0) {
+        /*
+         * A nonzero status means another function (normally Bluetooth) owns
+         * this card's download.  Do not race it; wait for its firmware to
+         * report ready, exactly as the reference driver does.
+         */
+        MV_LOGW("fw: firmware status %#x means this function is not the "
+                "download winner; waiting for the other function instead",
+                (unsigned)fwStatus);
+        status = mv_fw_wait_ready(hw, MV_FW_STATUS_POLL_MS,
+                                  MV_FW_STATUS_POLL_COUNT);
+        if (status != MV_OK) {
+            MV_LOGE("fw: the winning function did not bring the firmware up "
+                    "(status %d); the card may need a reset", (int)status);
+            return false;
+        }
+        MV_LOGI("fw: the winning function finished; ready cookie accepted");
+        return true;
+    }
+
     mv_fwdl_result_t result;
     memset(&result, 0, sizeof(result));
 
     /* mv_fw_download() uses the default tuning; NULL means "defaults". */
-    mv_status_t status = mv_fw_download(fHardware->hw(), image, length, NULL,
-                                        &result);
+    status = mv_fw_download(hw, image, length, NULL, &result);
     if (status != MV_OK) {
         MV_LOGE("fw: download failed (%d) after %u bytes / %u transfers",
                 (int)status, (unsigned)result.bytes_sent,
@@ -942,7 +1007,7 @@ bool MarvellAirPort::downloadFirmware(void)
         return false;
     }
 
-    status = mv_fw_wait_ready(fHardware->hw(), MV_FW_STATUS_POLL_MS,
+    status = mv_fw_wait_ready(hw, MV_FW_STATUS_POLL_MS,
                               MV_FW_STATUS_POLL_COUNT);
     if (status != MV_OK) {
         MV_LOGE("fw: firmware never reported ready (status %d) after %u x %u "
@@ -955,10 +1020,25 @@ bool MarvellAirPort::downloadFirmware(void)
     MV_LOGI("fw: %u bytes in %u transfers, ready cookie accepted",
             (unsigned)result.bytes_sent, (unsigned)result.transfers);
 
-    /*
-     * mv_fw_wait_ready() has already written HOST_INT_MASK/STATUS_MASK; from
-     * here on the interrupt handler is allowed to see status bits.
-     */
+    return enableFirmwareInterrupts();
+}
+
+/*
+ * Linux enables the firmware's host interrupt sources (0xC34 <- 0x0F) as a
+ * separate step after the firmware is ready, and only then installs the
+ * handler.  mv_fw_download() deliberately leaves 0xC34 at zero while the boot
+ * helper owns the card.  This is called from start() after mlanBringup(), not
+ * from downloadFirmware(): an interrupt raised the moment the mask goes up
+ * may drain rings and touch station state that do not exist yet.
+ */
+bool MarvellAirPort::enableFirmwareInterrupts(void)
+{
+    mv_status_t status = mv_fw_enable_host_int(fHardware->hw());
+    if (status != MV_OK) {
+        MV_LOGE("irq: could not unmask the firmware host interrupts (%d)",
+                (int)status);
+        return false;
+    }
     if (fInterrupt != NULL) {
         fInterrupt->enable();
     }
@@ -1491,12 +1571,13 @@ void MarvellAirPort::handleInterrupt(void)
 
     if ((pending & MV_HOST_INTR_CMD_DONE) != 0) {
         /*
-         * mv_dev_send() polls and acks this bit itself, so by the time this
-         * handler runs the bit is usually already gone.  Ack it anyway; there
-         * is no other consumer and leaving it set would be a storm.
+         * Deliberately not acknowledged here: mv_dev_send() polls this bit,
+         * reads CMD_SIZE and only then acks it.  Acking in the handler would
+         * race the polling command path (the handler runs on the work loop
+         * while start()/sendCommand() may be on another thread) and make the
+         * command time out with its response already sitting in the buffer.
          */
-        acknowledged |= MV_HOST_INTR_CMD_DONE;
-        MV_LOGD("irq: command done");
+        MV_LOGD("irq: command done (left for mv_dev_send)");
     }
 
     if ((pending & MV_HOST_INTR_UPLD_RDY) != 0) {

@@ -85,18 +85,46 @@ void MVPCIHardware::free(void)
  * pci_iomap(pdev, 2, 0) and reaches every register through it
  * (_src/pcie.c:2967 for the map, :230/:247/:260 for the accesses).
  *
- * NOTE: `2` here is the PCI BAR *index*, which is what
- * IOPCIDevice::getDeviceMemoryWithIndex() takes.  If a future board or a
- * different firmware-visible layout exposes the register block on another
- * index, this constant is the only thing that changes.
+ * NOTE: `barIndex` is the PCI BAR *number* (2 here), not an index into the
+ * IOPCIDevice memory-descriptor array; mapBar() resolves it through the BAR's
+ * config-space register.  If a future board exposes the register block on a
+ * different BAR, this constant is the only thing that changes.
  */
 bool MVPCIHardware::mapBar(uint32_t barIndex)
 {
-    IOMemoryDescriptor *mem = fProvider->getDeviceMemoryWithIndex(barIndex);
+    /*
+     * `barIndex` is the PCI BAR *number* (2 = the register file).  That is not
+     * the same thing as an index into IOPCIDevice's memory-descriptor array:
+     * I/O BARs are not in that array, and a 64-bit BAR takes one entry, so
+     * getDeviceMemoryWithIndex(2) can return NULL even when BAR2 exists.
+     * Resolve by config-space register first, then keep the old index-based
+     * lookup as a fallback for layouts where the two happen to coincide.
+     */
+    UInt8 barReg = (UInt8)(kIOPCIConfigBaseAddress0 + barIndex * sizeof(UInt32));
+    IOMemoryDescriptor *mem = fProvider->getDeviceMemoryWithRegister(barReg);
     if (mem == NULL) {
-        MV_LOGE("pci: no memory descriptor for BAR%u (is memory decoding "
-                "enabled? does the card expose the register file there?)",
-                (unsigned)barIndex);
+        mem = fProvider->getDeviceMemoryWithIndex(barIndex);
+    }
+    if (mem == NULL) {
+        MV_LOGE("pci: no memory descriptor for BAR%u (config 0x%02x)",
+                (unsigned)barIndex, (unsigned)barReg);
+        UInt32 barValue = fProvider->configRead32(barReg);
+        const char *barKind = (barValue & 1) ? "I/O"
+                            : ((barValue & 0x6) == 0x4) ? "64-bit memory"
+                            : "32-bit memory";
+        MV_LOGE("pci: BAR%u config[0x%02x] = 0x%08x (%s)",
+                (unsigned)barIndex, (unsigned)barReg, (unsigned)barValue,
+                barKind);
+        /* The enumeration makes the next log self-explanatory: it shows which
+         * memory ranges macOS did assign, and how big each one is. */
+        IOItemCount count = fProvider->getDeviceMemoryCount();
+        for (IOItemCount i = 0; i < count; i++) {
+            IOMemoryDescriptor *m = fProvider->getDeviceMemoryWithIndex((UInt32)i);
+            if (m != NULL) {
+                MV_LOGE("pci: memory[%u] is %llu bytes", (unsigned)i,
+                        (unsigned long long)m->getLength());
+            }
+        }
         return false;
     }
 

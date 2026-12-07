@@ -871,15 +871,24 @@ plist，恢复的仍是同一份 `MarvellAirPort.kext`。
    `scripts/一键安装.command` 现在安装前先记下“是否已加载”，装完先
    `kmutil unload -b` 再加载；卸不掉会提示“本次二进制要重启后才生效”。
 2. `kmutil showloaded | grep -i marvell` 是否真的加载；
-3. `ioreg -r -n MarvellAirPort -l` 是否出现；没有实例时按驱动日志分三层：
-   完全没有 `probe: offered` 行 = personality 没匹配上；`probe: declined` = 匹配上了但被拒；
-   `probe: accepted` 之后没有 `start:` 行 = `start()` 之前就失败了；
+3. `ioreg -r -n MarvellAirPort -l` 是否出现；没有实例时先抓**实时**日志（15.x 的
+   `log show` 常把第三方 kext 的历史消息解成 `<compose failure [UUID]>`，那不代表
+   驱动没说话，不要据此判“没有日志 = 没匹配上”）：
+   `log stream --style compact --level debug --predicate 'senderImagePath CONTAINS "MarvellAirPort" OR eventMessage CONTAINS "MarvellAirPort:"'`
+   另开一个窗口跑上面这条，然后 `sudo kmutil unload -b org.marvellw8897.MarvellAirPort && sudo kmutil load -p /Library/Extensions/MarvellAirPort.kext`。
+   看实时流分三层：没有 `probe: offered` = personality 没匹配上；`probe: declined` =
+   匹配上了但被拒；`probe: accepted` 之后没有 `start:` = `start()` 早期失败；
+   `start: [N/7] ... failed` 直接指出失败阶段；
+   如果 `log show` 已经只剩 compose failure，先试 `sudo dmesg | grep -i MarvellAirPort`
+   ——`dmesg` 读内核环形缓冲区，通常还保留格式化后的正文；
 4. 驱动日志是否报 BAR 映射失败、work loop 为空、固件缺失；
 5. 如果日志说 `the linked firmware image is empty`，确认 `firmware/pcie8897_uapsta.bin`
    存在，重新跑一次 `scripts/build-kext.sh`（它会重新生成 blob），再装。
 
 `scripts/一键安装.command` 在“加载成功”之后会自动跑 `verify_started()`，把上面的 PCI
 判定、IORegistry 实例、最近 15 分钟的驱动日志和当前网络接口一次打出来，不需要手敲这些命令。
+它现在会在装载前挂一个 `log stream`，装载后把实时驱动日志打出来——15.x 上 `log show`
+解不出的 `<compose failure [UUID]>` 不会再把 `start()` 的阶段信息一起吞掉。
 `probe()` 的日志是这一轮新加的：没有它，“没匹配上”和“匹配上了但 start 失败”只能靠猜。
 
 ### 7.7 加载时 panic

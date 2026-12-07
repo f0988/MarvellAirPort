@@ -40,6 +40,23 @@ typedef struct mv_fwdl_result {
 void mv_fwdl_defaults(mv_fwdl_params_t *params);
 
 /*
+ * Pre-download state check, mirroring mwifiex_check_fw_status() and the
+ * winner test in mwifiex_dnld_fw().
+ *
+ * Publishes the host interrupt mask and the driver-ready cookie, then reads
+ * the firmware status register once:
+ *   *ready      - firmware is already running (status == ready cookie)
+ *   *fw_status  - raw value; 0 means this function is the PCIe download
+ *                 winner, nonzero means some other function owns the card
+ *
+ * A caller that sees *ready == 1 must not download again.  A caller that sees
+ * a nonzero *fw_status should wait for the winner's firmware instead of
+ * downloading, which is what the reference driver does.
+ */
+mv_status_t mv_fw_check_state(const mv_hw_t *hw, uint32_t *fw_status,
+                              int *ready);
+
+/*
  * Downloads image[payload_offset..len) into the card's boot helper.
  * On MV_OK the card has acknowledged every block and reported zero length.
  */
@@ -53,5 +70,13 @@ mv_status_t mv_fw_download(const mv_hw_t *hw, const uint8_t *image, size_t len,
  */
 mv_status_t mv_fw_wait_ready(const mv_hw_t *hw, uint32_t poll_ms_per_try,
                              uint32_t max_tries);
+
+/*
+ * Unmasks the firmware's host interrupt sources (HOST_INT_MASK), the step
+ * Linux performs in mwifiex_pcie_enable_host_int() after the firmware is
+ * ready.  mv_fw_download() masks them while the boot helper owns the card;
+ * without this call command-response and event interrupts stay disabled.
+ */
+mv_status_t mv_fw_enable_host_int(const mv_hw_t *hw);
 
 #endif /* MARVELL_MV_FWDL_H */

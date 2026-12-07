@@ -13,6 +13,36 @@ void mv_fwdl_defaults(mv_fwdl_params_t *params)
     params->max_crc_retry = MV_MAX_WRITE_IOMEM_RETRY;
 }
 
+mv_status_t mv_fw_check_state(const mv_hw_t *hw, uint32_t *fw_status,
+                              int *ready)
+{
+    mv_status_t st;
+    uint32_t status = 0;
+
+    if (!hw || !hw->ops || !fw_status || !ready)
+        return MV_EINVAL;
+
+    /*
+     * Same register writes as mwifiex_check_fw_status(): mask the host
+     * interrupt sources and publish the driver-ready cookie, then sample the
+     * firmware status once.  Linux treats a card that already answers with the
+     * cookie as running and skips the download entirely.
+     */
+    st = mv_hw_write32(hw, MV_REG_HOST_INT_STATUS_MASK, MV_HOST_INTR_MASK);
+    if (st != MV_OK)
+        return st;
+    st = mv_hw_write32(hw, MV_REG_DRV_RDY, MV_FW_READY_COOKIE);
+    if (st != MV_OK)
+        return st;
+    st = mv_hw_read32(hw, MV_REG_FW_STATUS, &status);
+    if (st != MV_OK)
+        return st;
+
+    *fw_status = status;
+    *ready = (status == MV_FW_READY_COOKIE);
+    return MV_OK;
+}
+
 mv_status_t mv_fw_download(const mv_hw_t *hw, const uint8_t *image, size_t len,
                            const mv_fwdl_params_t *params,
                            mv_fwdl_result_t *result)
@@ -188,4 +218,13 @@ mv_status_t mv_fw_wait_ready(const mv_hw_t *hw, uint32_t poll_ms_per_try,
     }
 
     return MV_ETIMEDOUT;
+}
+
+mv_status_t mv_fw_enable_host_int(const mv_hw_t *hw)
+{
+    if (!hw || !hw->ops)
+        return MV_EINVAL;
+
+    /* mwifiex_pcie_enable_host_int(): 0xC34 <- HOST_INTR_MASK. */
+    return mv_hw_write32(hw, MV_REG_HOST_INT_MASK, MV_HOST_INTR_MASK);
 }

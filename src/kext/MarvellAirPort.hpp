@@ -262,6 +262,7 @@ private:
     bool createGateAndInterrupt(void);
     bool allocateDma(void);
     bool downloadFirmware(void);
+    bool enableFirmwareInterrupts(void);
     bool initRings(void);
     bool mlanBringup(void);
     void shutdownRings(void);

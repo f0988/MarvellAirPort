@@ -82,11 +82,17 @@ since unloading by bundle id is the only reliable way.
    necessarily the binary on disk: `kmutil load -p` is a no-op for an already
    loaded kext, so if the bundle was replaced after boot the running code is the
    old one. Compare `stat -f%m` of the binary with `sysctl -n kern.boottime`.)
-2. `log show --last 15m --info --predicate 'eventMessage CONTAINS "MarvellAirPort: "'`
-   — every driver line carries that prefix. No `probe:` line at all means the
-   personality never matched (usually: no 11ab:2b38 card); `probe: declined`
+2. Live capture first:
+   `log stream --style compact --level debug --predicate 'senderImagePath CONTAINS "MarvellAirPort" OR eventMessage CONTAINS "MarvellAirPort:"'`
+   while you load/unload. On 15.x `log show` often renders a third-party kext's
+   historical messages as `<compose failure [UUID]>`; that is an archive-decoding
+   artifact, not silence from the driver. Read the stages from the live stream:
+   no `probe:` line at all means the personality never matched; `probe: declined`
    means it matched and was refused; `probe: accepted` with no `start:` line
-   means `start()` failed before its first log.
+   means `start()` failed before its first log; `start: [N/7] ... failed` names
+   the stage. Historical `log show` is useful only when it decodes.
+   Fastest bypass if the archive is unreadable: `sudo dmesg | grep -i MarvellAirPort`
+   reads the kernel ring buffer, which normally keeps the formatted text.
 3. `ioreg -r -n MarvellAirPort -l` and `ioreg -p IOService -n IOPCIDevice` —
    did the personality attach, and to which device?
 4. `networksetup -listallhardwareports`, `ifconfig -l` — is there an `enN`
@@ -103,8 +109,9 @@ works" without these files is not a phase report.
 If the machine panics on kext load, boot with the USB stick's config, remove the
 entry, and capture the panic log (`/Library/Logs/DiagnosticReports/` or the
 `panic` output from `nvram`). A panic in `start()` is almost always a bad BAR
-mapping (`getDeviceMemoryWithIndex(2)` returning NULL) or a NULL work loop —
-both are logged before use, so the log should say which.
+mapping (no memory descriptor for BAR2, config register `0x18`) or a NULL work
+loop — both are logged before use, including the memory ranges macOS assigned,
+so the log should say which.
 
 ## 6. Things that will make this look "working" while it is not
 

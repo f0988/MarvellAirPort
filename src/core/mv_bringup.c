@@ -91,8 +91,11 @@ mv_status_t mv_bringup(mv_dev_t *dev, const mv_bringup_cfg_t *cfg,
         res.steps_done++;
     }
 
-    /* 5. PS_MODE_ENH.  Sending DIS_AUTO_PS is not a no-op: it cancels the
-     * firmware's own default, which is what mwifiex enables above. */
+    /* 5. PS_MODE_ENH.  Linux enables station power save by default
+     * (sta_cmd.c:2435-2444: EN_AUTO_PS | BITMAP_STA_PS), but the
+     * sleep-confirm path is not implemented here, so this driver
+     * deliberately disables it.  DIS_AUTO_PS is not a no-op: it overrides
+     * the firmware default. */
     res.ps_action = cfg->enable_sta_ps ? MV_PS_ACTION_EN_AUTO_PS
                                        : MV_PS_ACTION_DIS_AUTO_PS;
     built = mv_cmd_ps_mode_enh(frame, sizeof(frame), seq, res.ps_action,

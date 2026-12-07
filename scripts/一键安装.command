@@ -28,6 +28,30 @@ pause_if_terminal() {
     fi
 }
 
+# 装载期间实时抓驱动日志。macOS 的 log show 对第三方 kext 的历史消息经常
+# 只能解出 <compose failure [UUID]>（格式串所在镜像的 UUID 对不上），而
+# log stream 的实时消息是正常展开的；不抓这一份，start() 卡在哪一步只能猜。
+STREAM_PID=""
+STREAM_LOG=""
+stop_stream() {
+    if [ -n "${STREAM_PID}" ]; then
+        # 用 SIGINT 而不是 SIGTERM：Ctrl-C 是 log stream 的正常停止方式，
+        # 它会 flush 掉 stdio 缓冲再退出，重定向到文件时最后几行才不会丢。
+        kill -INT "${STREAM_PID}" 2>/dev/null || true
+        wait "${STREAM_PID}" 2>/dev/null || true
+        STREAM_PID=""
+    fi
+}
+trap stop_stream EXIT
+
+print_stream() {
+    stop_stream
+    if [ -s "${STREAM_LOG}" ]; then
+        say "装载期间的实时驱动日志"
+        tail -n 80 "${STREAM_LOG}" | sed 's/^/   /' || true
+    fi
+}
+
 # epoch 秒 → 本地时间，失败就原样返回（用于 kern.boottime / stat -f%m 的比较说明）。
 _mv_time() { date -r "$1" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$1"; }
 
@@ -203,6 +227,13 @@ require_linkable() {   # $1 = bundle 路径
         printf '%s\n' "${weak}" | awk 'NR<=5 { print "      " $0 }'
         note "这通常说明固件 blob 没链进去：请重新构建（build-kext.sh 会生成它）。"
         return 1
+    fi
+    if [ ! -s "${syms}" ]; then
+        # nm 本身失败（未选 Xcode、权限、受限 PATH）时输出为空。此时不能
+        # 断言符号缺失：用户那台 15.8.3 上就是这样误报，而 kmutil 实际装载成功。
+        rm -f "${syms}" "${syms}.u"
+        warn "nm 对 ${bin} 没有输出，无法确认 _kmod_info；不拦这次安装。"
+        return 0
     fi
     if ! grep -q ' _kmod_info$' "${syms}"; then
         rm -f "${syms}" "${syms}.u"
@@ -445,10 +476,13 @@ pci_8897_nodes() {
             if (vid ~ /ab110000/ && did ~ /382b0000/) { print nm; hit = 1 }
             vid = ""; did = ""
         }
-        /^[ \t]*\+-o / {
+        # ioreg 的树形前缀不只有空格/制表符，嵌套节点还带 "|"：
+        #   | |   +-o pci11ab,2b38@0  <class IOPCIDevice, ...>
+        # 只匹配 ^[ \t]* 会漏掉所有非顶层节点，于是 11ab:2b38 明明在也判成没有。
+        /^[ \t|]*\+-o / {
             flush()
             nm = $0
-            sub(/^[ \t]*\+-o /, "", nm)
+            sub(/^[ \t|]*\+-o /, "", nm)
             next
         }
         /"vendor-id"[ \t]*= <[0-9a-fA-F]+>/ { vid = $0 }
@@ -469,12 +503,23 @@ verify_started() {
             note "PCI: 本机存在 11ab:2b38"
             printf '%s\n' "${pci_nodes}" | sed 's/^/   /' || true
         else
-            warn "IORegistry 里找不到 PCI 设备 11ab:2b38（真 device id 是 382b0000）。"
-            note "没有这块卡时 kext 能装载但永远匹配不上，probe 不会执行，驱动日志自然是空的。"
-            note "这不是装载失败，是这台机器上没有目标硬件。"
+            warn "IORegistry 里找不到 PCI 设备 11ab:2b38。"
+            note "注意 ioreg 打印的 <382b0000> 是 little-endian 字节序，实际 device id 是 0x2b38；"
+            note "要同一个节点里 vendor <ab110000> 与 device <382b0000> 同时出现才算这块卡。"
             note "自己核对: ioreg -l -w0 -c IOPCIDevice | grep -E '\"(vendor|device)-id\"'"
         fi
-        out="$(ioreg -rc "${io_class}" -d 2 2>/dev/null || true)"
+        # kmutil load 返回时 start() 可能还在跑：固件 ready 等待本身最长
+        # 150 x 100 ms = 15 秒，加上下载/握手，所以这里最多等 20 秒。
+        # 只查一次会把“还没发布”误判成“没有实例”。
+        note "等待 start() 完成（固件握手最长约 15 秒）..."
+        out=""
+        for ((_try = 0; _try < 40; _try++)); do
+            out="$(ioreg -rc "${io_class}" -d 2 2>/dev/null || true)"
+            if [ -n "${out}" ]; then
+                break
+            fi
+            sleep 0.5
+        done
         # grep -c 而不是 -q：-q 一命中就退出，让 printf 吃 SIGPIPE，pipefail 下判断会反过来。
         if [ -n "${out}" ] && [ "$(printf '%s\n' "${out}" | grep -c "${io_class}" || true)" -gt 0 ]; then
             say "设备已匹配: IORegistry 里有 ${io_class} 实例"
@@ -498,15 +543,30 @@ verify_started() {
             fi
         fi
     fi
+    # dmesg 读的是内核环形缓冲区，不经过 unified log 的归档/解码，第三方 kext
+    # 的 IOLog 常常在这里仍是完整可读的；log show 只剩 compose failure 时，
+    # 这是最快的旁路。
+    if have dmesg; then
+        out="$(dmesg 2>/dev/null | grep -i "${NAME}" | tail -n 40 || true)"
+        if [ -n "${out}" ]; then
+            say "dmesg 里的 ${NAME} 消息（内核缓冲区，通常可直接读）"
+            printf '%s\n' "${out}" | sed 's/^/   /'
+        fi
+    fi
     if have ifconfig; then
         note "当前网络接口:"
         ifconfig -a 2>/dev/null | grep -E '^[a-z0-9]+:' | sed 's/^/   /' || true
     fi
+    # 先把实时流停掉并打出来：它覆盖了装载和上面的 start() 等待窗口，
+    # 比后面要跑十几秒的 log show 更直接。
+    print_stream
     # log show 在这台机器上要十几秒（全量扫描系统日志）。放在最后，前面有用的
     # 信息已经打完，按 ^C 也不会白跑。窗口取 15 分钟而不是 3 分钟：kext 若是开机时
     # 就装载的，start() 的报错发生在开机那一刻，最近几分钟里什么都没有。
     # 按 "MarvellAirPort: " 前缀过滤：驱动每条日志都带它（见 marvellLogSink）。
     if have log; then
+        note "历史日志若显示 <compose failure [UUID]>，那是 macOS 对第三方 kext 的"
+        note "归档解码问题，不是驱动没说话；以本次的实时捕获为准。"
         note "最近 15 分钟与 ${NAME} 有关的内核日志（末尾 40 行，可能要十几秒，可 ^C 跳过）:"
         log show --last 15m --info --style compact \
             --predicate "senderImagePath CONTAINS \"${NAME}\" OR eventMessage CONTAINS \"${NAME}:\"" \
@@ -530,6 +590,18 @@ fi
 
 say "尝试加载"
 LOAD_OK=0
+
+# 先挂实时日志，再装载。这样即使 log show 那边的历史消息全是
+# <compose failure [UUID]>，probe/start 的阶段日志也已经落到文件里了。
+STREAM_LOG="${LOG_DIR}/driver-stream.log"
+if have log; then
+    : >"${STREAM_LOG}"
+    log stream --style compact --level debug \
+        --predicate "senderImagePath CONTAINS \"${NAME}\" OR eventMessage CONTAINS \"${NAME}:\"" \
+        >"${STREAM_LOG}" 2>&1 &
+    STREAM_PID=$!
+    sleep 1
+fi
 
 # 先把提供者单独装载一次：它若在 IO80211Family.kext 的 PlugIns 里，插件通常
 # 不能单独装载，那就退而装载它所属的家族，让符号先进内核集合。
@@ -610,6 +682,7 @@ else
         kextlibs -xml "${DEST}" 2>&1 | sed 's/^/   /' || true
     fi
     note "本脚本没有修改 SIP/AMFI；若系统策略拒绝加载，需要由你自行在系统允许的配置下处理。"
+    print_stream
     pause_if_terminal
     exit 1
 fi

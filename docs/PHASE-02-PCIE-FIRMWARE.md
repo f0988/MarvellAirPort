@@ -66,9 +66,15 @@ interrupt bits: `0`, `1` (command response), `2` (event), `4`.
 
 ## Download protocol as implemented
 
-1. Mask host interrupts (`0xC34 ← 0`), read `0xCF4`; if it reads `0xFEDCBABA`
-   the image is a combo image and the Wi-Fi payload starts at the offset
-   returned by `mv_fw_wifi_offset()`.
+0. Before touching the helper, mirror `mwifiex_dnld_fw()`: mask host
+   interrupts, publish the driver-ready cookie (`0xCF0 ← 0xFEDCBA00`) and read
+   `FW_STATUS` once. If it already equals `0xFEDCBA00` the firmware is running
+   and the download is skipped. A nonzero status means another function
+   (normally Bluetooth) owns the download; this driver waits for that firmware
+   instead of racing it.
+1. Disable host interrupts (`0xC34 ← 0`) and compute the Wi-Fi payload offset
+   with `mv_fw_wifi_offset()` (a CMD1 image starts at 0; the linked image is
+   Wi-Fi-only, so the FLR/combo scratch path is not exercised).
 2. Loop:
    * poll `0xC40` up to 100 times, 10 µs apart, until the helper publishes a
      length; a published `0` means "download complete";
@@ -80,7 +86,10 @@ interrupt bits: `0`, `1` (command response), `2` (event), `4`.
      (`MV_ETIMEDOUT` after the retry budget);
    * advance by the unpadded length.
 3. Readiness: `0xC3C ← 0x0F`, `0xCF0 ← 0xFEDCBA00`, poll `0xC44` for
-   `0xFEDCBA00` (~150 tries, 100 ms apart).
+   `0xFEDCBA00` (~150 tries, 100 ms apart). Only after the cookie is seen,
+   unmask the firmware's interrupt sources (`0xC34 ← 0x0F`, the step Linux
+   calls `enable_int`); `mv_fw_download()` leaves `0xC34` at zero while the
+   boot helper owns the card.
 
 Every one of those numbers is a constant in `mv_fwdl.h` (`mv_fwdl_params_t`),
 so the retry budgets are tunable per device revision without touching logic.

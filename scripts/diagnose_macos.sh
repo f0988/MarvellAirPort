@@ -56,10 +56,12 @@ pci_nodes="$(ioreg -l -w0 -c IOPCIDevice 2>/dev/null | awk -v v="${VENDOR}" -v d
         if (vid ~ v && did ~ d) { print nm; hit = 1 }
         vid = ""; did = ""
     }
-    /^[ \t]*\+-o / {
+    # ioreg 的树形前缀不只有空格/制表符，嵌套节点还带 "|"；只匹配 ^[ \t]*
+    # 会漏掉所有非顶层节点，于是 11ab:2b38 明明在也判成没有。
+    /^[ \t|]*\+-o / {
         flush()
         nm = $0
-        sub(/^[ \t]*\+-o /, "", nm)
+        sub(/^[ \t|]*\+-o /, "", nm)
         next
     }
     /"vendor-id"[ \t]*= <[0-9a-fA-F]+>/ { vid = $0 }
@@ -97,17 +99,38 @@ if have log; then
     # 驱动每条日志都带 "MarvellAirPort: " 前缀（src/kext/MarvellAirPort.cpp 的
     # marvellLogSink）。窗口不能太短: kext 若是开机时就加载的，start() 的报错在
     # 开机那一刻，最近几分钟里什么都没有。
+    #
+    # 15.x 上 log show 对第三方 kext 的历史消息经常只剩 <compose failure
+    # [UUID]>（格式串所在镜像的 UUID 对不上），所以这里同时按 senderImagePath
+    # 过滤：哪怕正文解不出来，至少能确认驱动说过话；正文看实时 log stream。
     out="$(log show --last 15m --info --style compact \
-              --predicate "eventMessage CONTAINS \"${NAME}: \"" 2>/dev/null | tail -n 40 || true)"
+              --predicate "senderImagePath CONTAINS \"${NAME}\" OR eventMessage CONTAINS \"${NAME}:\"" \
+              2>/dev/null | tail -n 40 || true)"
     if [ -n "${out}" ]; then
         printf '%s\n' "${out}" | sed 's/^/   /'
+        if printf '%s\n' "${out}" | grep -q "compose failure"; then
+            note ""
+            note "上面有 <compose failure [UUID]>：这是 macOS 的日志归档解码问题，"
+            note "不是驱动没说话。正文用实时流看（另开一个窗口，先跑命令再装卸）:"
+            note "  log stream --style compact --level debug --predicate 'senderImagePath CONTAINS \"${NAME}\"'"
+            note "  sudo kmutil unload -b ${BUNDLE_ID} && sudo kmutil load -p ${DEST}"
+        fi
     else
         note "最近 15 分钟没有任何驱动日志。"
-        note "若 kext 是开机时就加载的，把窗口放大再试:"
-        note "  log show --last 2h --info --predicate 'eventMessage CONTAINS \"${NAME}: \"'"
+        note "也可能只是历史消息被归档成了 compose failure；用上面的 log stream 实时确认。"
     fi
 else
     warn "没有 log 命令"
+fi
+
+# dmesg 走内核环形缓冲区，不经过 unified log 的归档解码，第三方 kext 的
+# IOLog 常常仍可读——这是 compose failure 最快的一条旁路。
+if have dmesg; then
+    out="$(dmesg 2>/dev/null | grep -i "${NAME}" | tail -n 40 || true)"
+    if [ -n "${out}" ]; then
+        say "补充: dmesg 里的 ${NAME} 消息"
+        printf '%s\n' "${out}" | sed 's/^/   /'
+    fi
 fi
 
 # ---------------------------------------------------------------------------
