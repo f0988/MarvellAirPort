@@ -318,6 +318,7 @@ bool MarvellAirPort::init(OSDictionary *properties)
     fInterrupt = NULL;
     fTimer = NULL;
     fWorkLoop = NULL;
+    fWorkLoopOwned = false;
     fInterface = NULL;
     fLink.init();
 
@@ -424,13 +425,15 @@ void MarvellAirPort::free(void)
                 (const void *)fInterrupt);
     }
     /*
-     * IOWorkLoop::workLoop() hands back one reference and the loop lives as
-     * long as the service does; it is not released here, because the
-     * superclass drops the loop it created on the way down (IOService::free)
-     * and a second release panics at unload.  Dropping the pointer is the
-     * whole cleanup, as it was before this used the family's singleton.
+     * Release the work loop if we allocated it ourselves with new.
+     * Singleton and borrowed loops must not be released (the system manages them).
      */
+    if (fWorkLoop != NULL && fWorkLoopOwned) {
+        MV_LOGI("free: releasing owned work loop");
+        fWorkLoop->release();
+    }
     fWorkLoop = NULL;
+    fWorkLoopOwned = false;
     IO80211Controller::free();
 }
 
@@ -662,6 +665,7 @@ bool MarvellAirPort::createWorkLoop(void)
     if (loop != NULL) {
         if (loop->init()) {
             fWorkLoop = loop;
+            fWorkLoopOwned = true;  /* We allocated it, we must release it */
             MV_LOGI("workloop: created dedicated IOWorkLoop instance");
             return true;
         } else {
@@ -678,6 +682,7 @@ bool MarvellAirPort::createWorkLoop(void)
     loop = IOWorkLoop::workLoop();
     if (loop != NULL) {
         fWorkLoop = loop;
+        fWorkLoopOwned = false;  /* Singleton, not owned */
         MV_LOGI("workloop: using IOWorkLoop singleton (fallback mode)");
         return true;
     }
@@ -688,6 +693,7 @@ bool MarvellAirPort::createWorkLoop(void)
     loop = IO80211Controller::getWorkLoop();
     if (loop != NULL) {
         fWorkLoop = loop;
+        fWorkLoopOwned = false;  /* Borrowed from superclass */
         MV_LOGI("workloop: using IO80211Controller work loop (fallback mode)");
         return true;
     }
@@ -1582,6 +1588,10 @@ void MarvellAirPort::drainRx(void)
  */
 bool MarvellAirPort::deliverRxFrame(const uint8_t *frame, size_t length)
 {
+    if (frame == NULL) {
+        countRxDrop("NULL frame pointer");
+        return false;
+    }
     if (length < MV_ETHERNET_HDR_LEN) {
         countRxDrop("runt");
         return false;
@@ -1670,6 +1680,10 @@ bool MarvellAirPort::deliverRxFrame(const uint8_t *frame, size_t length)
 /* Sends an already framed 802.1X frame (Ethernet header included). */
 bool MarvellAirPort::transmitEapol(const uint8_t *frame, size_t length)
 {
+    if (frame == NULL) {
+        MV_LOGE("station: transmitEapol called with NULL frame pointer");
+        return false;
+    }
     if (!fTxRingReady || !fDataPathEnabled) {
         MV_LOGW("station: cannot send a %u byte EAPOL frame: the data path is "
                 "down",
@@ -2231,11 +2245,39 @@ IONetworkInterface *MarvellAirPort::createInterface(void)
      * this change exists to keep out of the binary.  IO80211Controller's
      * createInterface() is documented to return an IO80211Interface, and the
      * pointer adjustment is compile-time, so no symbol is imported.
+     * 
+     * SAFETY: Verify that the returned interface has the expected class name
+     * without using OSDynamicCast. This prevents silent failures if the system
+     * returns an incompatible interface type.
      */
+    const OSMetaClass *meta = netif->getMetaClass();
+    if (meta == NULL) {
+        MV_LOGE("if: interface has no metaclass; cannot verify type");
+        netif->release();
+        return NULL;
+    }
+    const char *className = meta->getClassName();
+    if (className == NULL) {
+        MV_LOGE("if: interface metaclass has no name; cannot verify type");
+        netif->release();
+        return NULL;
+    }
+    /*
+     * Check that the class name contains "IO80211Interface" - this avoids
+     * importing the metaclass symbol while still verifying the type.
+     */
+    if (strstr(className, "IO80211Interface") == NULL) {
+        MV_LOGE("if: family returned unexpected interface type '%s' (expected "
+                "IO80211Interface); driver cannot use this interface",
+                className);
+        netif->release();
+        return NULL;
+    }
+    
     IO80211Interface *wifi = static_cast<IO80211Interface *>(netif);
     fInterface = wifi;
     fLink.attach(wifi);
-    MV_LOGI("if: the family created the interface");
+    MV_LOGI("if: the family created the interface (type: %s)", className);
     return netif;
 }
 
@@ -3218,12 +3260,23 @@ IOReturn MarvellAirPort::setCipherKey(void *data)
      * it is also the machine that turns the PMK into the PTK/GTK.  A raw 32-byte
      * PSK has no path through that API, so handing one in would be recorded and
      * then silently ignored at association time -- refusing says so up front.
+     *
+     * APPLE80211_KEY_BUFF_LEN is 32, which is the buffer size in apple80211_key.
+     * WPA2-PSK allows passphrases up to 63 characters, but the Apple ioctl
+     * structure cannot carry more than 32 bytes.  key_len reports what the
+     * caller tried to pass; if it exceeds the buffer, reject the whole request
+     * rather than silently truncating and accepting a wrong passphrase.
      */
-    uint16_t length = (key->key_len > (uint32_t)APPLE80211_KEY_BUFF_LEN)
-                          ? (uint16_t)APPLE80211_KEY_BUFF_LEN
-                          : (uint16_t)key->key_len;
+    if (key->key_len > (uint32_t)APPLE80211_KEY_BUFF_LEN) {
+        MV_LOGE("key: CIPHER_KEY with a %u-character key exceeds the %u-byte "
+                "apple80211_key.key buffer; cannot accept truncated passphrase",
+                (unsigned)key->key_len, (unsigned)APPLE80211_KEY_BUFF_LEN);
+        return kIOReturnBadArgument;
+    }
 
-    if (length < MV_STATION_PASS_MIN) {
+    uint16_t length = (uint16_t)key->key_len;
+
+    if (length < MV_STATION_PASS_MIN || length > MV_STATION_PASS_MAX) {
         MV_LOGE("key: CIPHER_KEY with a %u-character key; WPA2-PSK needs %u..%u "
                 "characters",
                 (unsigned)length, (unsigned)MV_STATION_PASS_MIN,
@@ -3261,7 +3314,7 @@ IOReturn MarvellAirPort::handleScanRequest(void *data)
     uint8_t channels[APPLE80211_MAX_CHANNELS];
     uint32_t count = 0;
     if (scan->num_channels > 0) {
-        for (uint32_t i = 0; i < scan->num_channels; i++) {
+        for (uint32_t i = 0; i < scan->num_channels && count < APPLE80211_MAX_CHANNELS; i++) {
             uint8_t channel = (uint8_t)scan->channels[i].channel;
             if (channel != 0) {
                 channels[count++] = channel;
@@ -3274,7 +3327,7 @@ IOReturn MarvellAirPort::handleScanRequest(void *data)
          * channels are included and marked passive by scanChannels(), so the
          * sweep no longer has to skip them.
          */
-        for (uint32_t i = 0; i < kChannelCount; i++) {
+        for (uint32_t i = 0; i < kChannelCount && count < APPLE80211_MAX_CHANNELS; i++) {
             channels[count++] = kChannels[i].channel;
         }
     }

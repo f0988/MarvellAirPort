@@ -397,6 +397,7 @@ private:
     IOInterruptEventSource *fInterrupt; /* owned, added to fWorkLoop */
     IOTimerEventSource *fTimer;         /* owned, added to fWorkLoop */
     IOWorkLoop *fWorkLoop;              /* created in createWorkLoop(), kept for life */
+    bool fWorkLoopOwned;                /* true if we allocated it with new and must release */
     /*
      * The interface object belongs to the 802.11 family: it is created by
      * IO80211Controller::createInterface() and only borrowed here, so that we
